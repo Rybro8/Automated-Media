@@ -101,7 +101,7 @@
         description: Downloading / seeding / failed / by category
         widget:
           type: customapi
-          url: http://<NAS_LAN_IP>:8011/
+          url: http://172.17.0.1:8011/
           display: list
           mappings:
             - field: downloading
@@ -169,7 +169,7 @@
         description: md127 (RAID1) array health
         widget:
           type: customapi
-          url: http://<NAS_LAN_IP>:8010/
+          url: http://172.17.0.1:8010/
           mappings:
             - field: health
               label: Status

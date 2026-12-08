@@ -68,9 +68,9 @@ ask_secret() {
     V[$key]=$a; return
   done
 }
-# ask_req KEY "prompt" regex "example"   visible input that must match regex; re-asks
+# ask_req KEY "prompt" regex "example" [default]   visible input that must match regex; re-asks
 ask_req() {
-  local key=$1 prompt=$2 re=$3 ex=$4 cur=${V[$1]:-} a
+  local key=$1 prompt=$2 re=$3 ex=$4 cur=${V[$1]:-${5:-}} a
   if [[ -n "$RENDER_ONLY" ]]; then V[$key]=${cur:-$ex}; return; fi
   while true; do
     read -rp "  $prompt${cur:+ ${D}[$cur]${N}}: " a </dev/tty; a=${a:-$cur}; a=${a//[[:space:]]/}
@@ -98,8 +98,9 @@ load_env() { # merge an existing .env into V (so re-runs keep values)
 }
 write_env() { # write_env <stack> KEY...   -> $STACKS/<stack>/.env, mode 600
   local f="$STACKS/$1/.env"; shift
-  { echo "# Written by install.sh $(date -I). Mode 600, never commit."
-    for k in "$@"; do printf '%s=%s\n' "$k" "${V[$k]:-}"; done; } > "$f.tmp"
+  ( umask 077
+    { echo "# Written by install.sh $(date -I). Mode 600, never commit."
+      for k in "$@"; do printf '%s=%s\n' "$k" "${V[$k]:-}"; done; } > "$f.tmp" )
   chmod 600 "$f.tmp"; mv "$f.tmp" "$f"; own "$f"
 }
 own() { [[ -n "$RENDER_ONLY" ]] || chown -R "$PUID:$PGID" "$@"; }
@@ -185,10 +186,15 @@ if [[ -z "$RENDER_ONLY" ]]; then
       # manual plugin install (official release binary for this CPU).
       arch=$(uname -m); case $arch in x86_64|aarch64|armv7l|ppc64le|s390x|riscv64) ;; *) die "no compose v2 build for CPU '$arch'";; esac
       say "  No compose v2 package in apt; downloading the official plugin from github.com/docker/compose"
-      mkdir -p /usr/local/lib/docker/cli-plugins
-      curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
-        "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${arch}"
-      chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose
+      base="https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${arch}"
+      dl=$(mktemp -d)
+      curl -fsSL -o "$dl/docker-compose" "$base"
+      curl -fsSL -o "$dl/docker-compose.sha256" "$base.sha256"
+      want=$(awk '{print $1}' "$dl/docker-compose.sha256"); got=$(sha256sum "$dl/docker-compose" | awk '{print $1}')
+      [[ -n $want && $want == "$got" ]] || { rm -rf -- "${dl:?}"; die "compose download failed its SHA-256 check; not installing it"; }
+      ok "compose plugin checksum verified"
+      install -D -o root -g root -m 755 "$dl/docker-compose" /usr/local/lib/docker/cli-plugins/docker-compose
+      rm -rf -- "${dl:?}"
     fi
     docker compose version >/dev/null 2>&1 || die "'docker compose' still isn't working; install Docker CE from https://get.docker.com"
   fi
@@ -232,16 +238,23 @@ step "3/8  Basic settings"
 DEF_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo America/New_York)
 DEF_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
 DEF_TS=$(tailscale ip -4 2>/dev/null | head -1 || true)
-ask TZ_NAME   "Time zone" "${DEF_TZ:-America/New_York}"
-ask DATA_DIR  "Data/media folder (your big disk or RAID mount)" /mnt/data
-ask APPDATA   "App config folder" "$USER_HOME/appdata"
-ask STACKS    "Compose stacks folder" "$USER_HOME/stacks"
-ask LAN_IP    "This machine's LAN IP" "${DEF_IP:-192.168.1.10}"
-ask TS_IP     "Tailscale IP (Enter = none, uses the LAN IP)" "${DEF_TS:-}"
+PATH_RE='^/[A-Za-z0-9._/-]+$'; IP_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+ask_req TZ_NAME  "Time zone" '^[A-Za-z0-9_+/-]+$' America/New_York "${DEF_TZ:-America/New_York}"
+ask_req DATA_DIR "Data/media folder (your big disk or RAID mount)" "$PATH_RE" /mnt/data /mnt/data
+ask_req APPDATA  "App config folder" "$PATH_RE" "$USER_HOME/appdata" "$USER_HOME/appdata"
+ask_req STACKS   "Compose stacks folder" "$PATH_RE" "$USER_HOME/stacks" "$USER_HOME/stacks"
+ask_req LAN_IP   "This machine's LAN IP" "$IP_RE" 192.168.1.10 "${DEF_IP:-}"
+ask_req TS_IP    "Tailscale IP (Enter = none, uses the LAN IP)" '^(([0-9]{1,3}\.){3}[0-9]{1,3})?$' "" "${DEF_TS:-}"
+# docker0 bridge address: the internal APIs (8010-8012) listen only there, not on the LAN
+DOCKER_GW=172.17.0.1
+if [[ -z "$RENDER_ONLY" ]]; then
+  DOCKER_GW=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)
+  [[ $DOCKER_GW =~ $IP_RE ]] || DOCKER_GW=172.17.0.1
+fi
 TZ_NAME=${V[TZ_NAME]} DATA_DIR=${V[DATA_DIR]} APPDATA=${V[APPDATA]} STACKS=${V[STACKS]}
 LAN_IP=${V[LAN_IP]} TS_IP=${V[TS_IP]:-${V[LAN_IP]}}
 if [[ -n "$RENDER_ONLY" ]]; then APPDATA="$RENDER_ONLY${APPDATA#$RENDER_ONLY}"; STACKS="$RENDER_ONLY${STACKS#$RENDER_ONLY}"; fi
-GH_USER=""; [[ $P_HOME ]] && { ask GH_USER "GitHub username for the dashboard bookmark (optional)" ""; GH_USER=${V[GH_USER]}; }
+GH_USER=""; [[ $P_HOME ]] && { ask_req GH_USER "GitHub username for the dashboard bookmark (optional)" '^[A-Za-z0-9-]{0,39}$' ""; GH_USER=${V[GH_USER]}; }
 
 if [[ -z "$RENDER_ONLY" ]] && ! mountpoint -q "$DATA_DIR"; then
   warn "$DATA_DIR is not a separate mount. Fine for a test VM; on a real NAS mount your data disk/RAID there first."
@@ -276,6 +289,7 @@ render() { # render <src> <dst>
       -e "s#user: \"1000:1000\"#user: \"${PUID}:${PGID}\"#" \
       -e "s#TZ=America/New_York#TZ=${TZ_NAME}#" \
       -e "s#<NAS_LAN_IP>#${LAN_IP}#g; s#<NAS_TAILSCALE_IP>#${TS_IP}#g" \
+      -e "s#172\.17\.0\.1:#${DOCKER_GW}:#g" \
       -e "s#https://github.com/<your-username>#https://github.com/${GH_USER:-}#g" \
       "$1" > "$2"
 }
@@ -314,8 +328,8 @@ step "5/8  Accounts, tokens and webhooks"
 say "  ${D}Re-running? Press Enter at any prompt to keep the value you already have.${N}"
 
 if [[ $P_VPN ]]; then
-  ask VPN_PROVIDER "VPN provider (gluetun name: mullvad, protonvpn, airvpn, …)" mullvad
-  ask VPN_COUNTRY  "VPN server country" USA
+  ask_req VPN_PROVIDER "VPN provider (gluetun name: mullvad, protonvpn, airvpn, …)" '^[a-z0-9_-]+$' mullvad mullvad
+  ask_req VPN_COUNTRY  "VPN server country" '^[A-Za-z,]+$' USA USA
   sed -i -e "s#VPN_SERVICE_PROVIDER=mullvad#VPN_SERVICE_PROVIDER=${V[VPN_PROVIDER]}#" \
          -e "s#SERVER_COUNTRIES=USA#SERVER_COUNTRIES=${V[VPN_COUNTRY]}#" "$STACKS/pirate/docker-compose.yml"
   if [[ ${V[VPN_PROVIDER]} == mullvad ]]; then
@@ -364,7 +378,7 @@ if [[ $P_UPD ]]; then
   ask_req APPROVER_IDS "Approver user ID(s)" '^[0-9]{15,20}(,[0-9]{15,20})*$' 123456789012345678
   V[WATCHTOWER_HTTP_API_TOKEN]=${V[WATCHTOWER_HTTP_API_TOKEN]:-${V[WATCHTOWER_TOKEN]:-$(openssl rand -hex 24)}}
   V[WATCHTOWER_TOKEN]=${V[WATCHTOWER_HTTP_API_TOKEN]}
-  V[WATCHTOWER_URL]=${V[WATCHTOWER_URL]:-http://${LAN_IP}:8012}
+  V[WATCHTOWER_URL]=${V[WATCHTOWER_URL]:-http://${DOCKER_GW}:8012/v1/update}   # the bot POSTs here
   ok "generated a Watchtower API token (shared by Watchtower and the bot)"
 fi
 

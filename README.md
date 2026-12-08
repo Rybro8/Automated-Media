@@ -105,6 +105,13 @@ What the installer does, by hand:
 - **No raw Docker socket for read-only consumers:** Homepage, Diun and the
   weekly report go through read-only socket proxies. Only tools that must change
   containers (watchtower, update-bot, portainer) mount the real socket.
+- **Internal APIs stay off the LAN:** the RAID-status and torrent-stats APIs (8010, 8011)
+  and Watchtower's update API (8012) listen only on the Docker bridge (`172.17.0.1`).
+  The dashboard and bot can reach them; other machines on your network can't.
+- **Root never writes through links in user-owned folders:** `apt-check.sh` and
+  `apt-apply.sh` run as root but report into the bot's folder. They create files with
+  `O_NOFOLLOW`/`O_EXCL` through a directory handle, so a planted symlink can't redirect
+  the write.
 - **`apt-apply.sh` restarts socket consumers** if a docker-ce upgrade replaced
   the socket. With `live-restore` the containers would otherwise keep a dead socket.
 

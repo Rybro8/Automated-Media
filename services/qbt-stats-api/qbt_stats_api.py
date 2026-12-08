@@ -1,4 +1,5 @@
 import os
+import sys
 import http.server
 import json
 import urllib.request
@@ -70,7 +71,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except Exception as e:
-            body = json.dumps({"error": str(e)}).encode()
+            # Details go to the container log only; clients get a generic message
+            # (exception text can include the qBittorrent URL and other internals).
+            print(f"qbt-stats-api: upstream error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            body = json.dumps({"error": "upstream unavailable"}).encode()
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

@@ -27,4 +27,4 @@ weekly-report, update-bot, watchtower, portainer.
   homepage's docker.yaml backup is `~/stacks/homepage/homemanager-docker.yaml.pre-socket-proxy-2026-12-01`.
 
 ## Known leftovers
-- Watchtower's API is published on 0.0.0.0:8012 (token-protected); update-bot calls it via <NAS_LAN_IP>:8012.
+- Watchtower's API (token-protected) is published only on the docker0 bridge (172.17.0.1:8012); update-bot calls it there.

@@ -8,7 +8,8 @@ services:
     working_dir: "/app"
     command: ["python", "mdstat_api.py"]
     ports:
-      - "8010:8000/tcp"
+      # bound to the docker0 bridge: reachable from containers/host, not the LAN
+      - "172.17.0.1:8010:8000/tcp"
     volumes:
       - "/home/nas/appdata/mdstat-api/mdstat_api.py:/app/mdstat_api.py:ro"
       - "/proc/mdstat:/host/mdstat:ro"
@@ -35,7 +36,8 @@ services:
     working_dir: "/app"
     command: ["python", "qbt_stats_api.py"]
     ports:
-      - "8011:8000/tcp"
+      # bound to the docker0 bridge: reachable from containers/host, not the LAN
+      - "172.17.0.1:8011:8000/tcp"
     volumes:
       - "/home/nas/appdata/qbt-stats-api/qbt_stats_api.py:/app/qbt_stats_api.py:ro"
     environment:

@@ -8,7 +8,8 @@ services:
     image: nickfedor/watchtower:latest
     container_name: watchtower
     ports:
-      - "8012:8080"
+      # bound to the docker0 bridge: reachable from containers/host, not the LAN
+      - "172.17.0.1:8012:8080"
     environment:
       - WATCHTOWER_HTTP_API_UPDATE=true
       - WATCHTOWER_HTTP_API_TOKEN=${WATCHTOWER_HTTP_API_TOKEN:?set WATCHTOWER_HTTP_API_TOKEN in .env}
