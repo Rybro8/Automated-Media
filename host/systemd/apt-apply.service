@@ -3,4 +3,5 @@ Description=Apply pending apt upgrades (triggered by approval)
 
 [Service]
 Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/apt-apply.sh

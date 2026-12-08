@@ -3,4 +3,5 @@ Description=Check for available apt package updates
 
 [Service]
 Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/apt-check.sh
