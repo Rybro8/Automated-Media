@@ -1,0 +1,15 @@
+[Unit]
+Description=Power Loss / Clean Shutdown Detector
+DefaultDependencies=no
+After=network-online.target
+Wants=network-online.target
+Before=shutdown.target reboot.target halt.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/power-status-check.sh
+ExecStop=/bin/sh -c 'mkdir -p /var/lib/power-status && date -Iseconds > /var/lib/power-status/clean_shutdown'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly NAS config backup
+[Timer]
+OnCalendar=*-*-* 08:30:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+[Install]
+WantedBy=timers.target

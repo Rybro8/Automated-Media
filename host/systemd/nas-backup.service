@@ -1,0 +1,7 @@
+[Unit]
+Description=Restic snapshot of NAS configs to the OS SSD
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nas-backup.sh
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for apt upgrade approval trigger
+
+[Path]
+PathExists=/home/nas/appdata/update-bot/data/apply_trigger
+Unit=apt-apply.service
+
+[Install]
+WantedBy=multi-user.target

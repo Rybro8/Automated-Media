@@ -1,0 +1,6 @@
+[Unit]
+Description=Apply pending apt upgrades (triggered by approval)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/apt-apply.sh

@@ -1,0 +1,50 @@
+# Update tooling. Secrets live in .env next to this file (mode 600).
+#
+# Watchtower only runs when update-bot calls its HTTP API (no periodic polling),
+# and update-bot now waits for it to finish before running apt
+# (a docker-ce upgrade restarts dockerd and would interrupt a Watchtower run).
+services:
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: watchtower
+    ports:
+      - "8012:8080"
+    environment:
+      - WATCHTOWER_HTTP_API_UPDATE=true
+      - WATCHTOWER_HTTP_API_TOKEN=${WATCHTOWER_HTTP_API_TOKEN:?set WATCHTOWER_HTTP_API_TOKEN in .env}
+      - WATCHTOWER_CLEANUP=true
+      # Update one container at a time (stop -> recreate -> start) instead of
+      # stopping everything first, so an interruption orphans at most one.
+      - WATCHTOWER_ROLLING_RESTART=true
+      # Give apps (Jellyfin, *arr databases) time to shut down cleanly.
+      - WATCHTOWER_TIMEOUT=60s
+      - WATCHTOWER_NO_STARTUP_MESSAGE=true
+      - DOCKER_API_VERSION=1.44
+      - TZ=America/New_York
+    labels:
+      - com.centurylinklabs.watchtower=true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  diun:
+    image: crazymax/diun:latest
+    container_name: diun
+    command: serve
+    environment:
+      - TZ=America/New_York
+      - LOG_LEVEL=info
+      - DIUN_NOTIF_DISCORD_WEBHOOKURL=${DIUN_DISCORD_WEBHOOK:?set DIUN_DISCORD_WEBHOOK in .env}
+      # Read-only filtered proxy (~/stacks/socket-proxy) instead of the raw socket.
+      - DIUN_PROVIDERS_DOCKER_ENDPOINT=tcp://socket-proxy:2375
+    volumes:
+      - /home/nas/appdata/diun/data:/data
+      - /home/nas/appdata/diun/diun.yml:/etc/diun/diun.yml:ro
+    networks:
+      - default
+      - socket-proxy
+    restart: unless-stopped
+
+networks:
+  socket-proxy:
+    external: true

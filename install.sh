@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+# Interactive installer for this NAS stack.
+#
+#   git clone <this repo> && cd <repo>
+#   sudo ./install.sh
+#
+# Asks which parts you want, walks you through getting every API key / token
+# (step by step, only for what you picked), writes the .env files (mode 600),
+# and starts the stacks in the right order. Safe to re-run: existing .env values
+# are offered as defaults, and running stacks are just updated.
+#
+#   sudo ./install.sh --render-only /tmp/out   # write rendered files only (no docker, no root)
+set -Eeuo pipefail
+((BASH_VERSINFO[0] >= 4)) || { echo "needs bash 4 or newer"; exit 1; }
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RENDER_ONLY=""
+[[ "${1:-}" == "--render-only" ]] && RENDER_ONLY="${2:?usage: --render-only <dir>}"
+[[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+
+# ---------------------------------------------------------------- ui helpers
+if [[ -t 1 ]]; then B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+else B='' D='' G='' Y='' R='' C='' N=''; fi
+say()   { printf '%s\n' "$*"; }
+step()  { printf '\n%s==> %s%s\n' "$B$C" "$*" "$N"; }
+ok()    { printf '%s  ✓ %s%s\n' "$G" "$*" "$N"; }
+warn()  { printf '%s  ! %s%s\n' "$Y" "$*" "$N"; }
+die()   { printf '%s  ✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+trap 'die "failed at line $LINENO: $BASH_COMMAND"' ERR
+
+# guide "Title" "step 1" "step 2" ...  -> numbered how-to box
+guide() {
+  local title=$1; shift; local i=1
+  printf '\n%s┌─ How to get: %s%s\n' "$Y" "$title" "$N"
+  for s in "$@"; do printf '%s│%s  %d. %s\n' "$Y" "$N" "$i" "$s"; i=$((i+1)); done
+  printf '%s└─%s\n' "$Y" "$N"
+}
+pause() { [[ -n "$RENDER_ONLY" ]] && return; read -rp "  Press Enter when done… " _ </dev/tty; }
+
+# yesno "question" [y|n]
+yesno() {
+  local q=$1 def=${2:-y} a hint="[Y/n]"; [[ $def == n ]] && hint="[y/N]"
+  [[ -n "$RENDER_ONLY" ]] && { [[ $def == y ]]; return; }
+  while true; do
+    read -rp "  $q $hint " a </dev/tty; a=${a:-$def}
+    case ${a,,} in y|yes) return 0;; n|no) return 1;; esac
+  done
+}
+
+declare -A V=()   # every collected value, keyed by .env variable name
+
+# ask KEY "prompt" [default]          visible input
+# ask_secret KEY "prompt" [regex]     hidden input; keeps the current value on Enter
+ask() {
+  local key=$1 prompt=$2 def=${V[$1]:-${3:-}} a
+  if [[ -n "$RENDER_ONLY" ]]; then V[$key]=$def; return; fi
+  read -rp "  $prompt${def:+ ${D}[$def]${N}}: " a </dev/tty
+  V[$key]=${a:-$def}
+}
+ask_secret() {
+  local key=$1 prompt=$2 re=${3:-} cur=${V[$1]:-} a
+  if [[ -n "$RENDER_ONLY" ]]; then V[$key]=${cur:-RENDERED_${key}}; return; fi
+  while true; do
+    read -rsp "  $prompt${cur:+ ${D}[Enter = keep current]${N}}: " a </dev/tty; echo
+    a=${a:-$cur}; a=${a//[[:space:]]/}
+    if [[ -z $a ]]; then warn "required. Paste it, or Ctrl+C to stop and come back later"; continue; fi
+    if [[ -n $re && ! $a =~ $re ]]; then warn "that doesn't look right. Check the steps above and try again"; continue; fi
+    V[$key]=$a; return
+  done
+}
+# ask_req KEY "prompt" regex "example"   visible input that must match regex; re-asks
+ask_req() {
+  local key=$1 prompt=$2 re=$3 ex=$4 cur=${V[$1]:-} a
+  if [[ -n "$RENDER_ONLY" ]]; then V[$key]=${cur:-$ex}; return; fi
+  while true; do
+    read -rp "  $prompt${cur:+ ${D}[$cur]${N}}: " a </dev/tty; a=${a:-$cur}; a=${a//[[:space:]]/}
+    [[ $a =~ $re ]] && { V[$key]=$a; return; }
+    warn "expected something like: $ex"
+  done
+}
+# pick a value already collected (e.g. reuse one webhook for several things)
+ask_webhook() {
+  local key=$1 what=$2 last=${LAST_WEBHOOK:-}
+  if [[ -z ${V[$key]:-} && -n $last ]] && [[ -z "$RENDER_ONLY" ]] && yesno "Use the same webhook as before for $what?" y; then
+    V[$key]=$last; return
+  fi
+  ask_secret "$key" "Discord webhook URL for $what" '^https://(ptb\.|canary\.)?discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$'
+  LAST_WEBHOOK=${V[$key]}
+}
+
+load_env() { # merge an existing .env into V (so re-runs keep values)
+  [[ -f $1 ]] || return 0
+  local k v
+  while IFS='=' read -r k v; do
+    [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [[ -n $v ]] && V[$k]=$v
+  done < "$1"
+  return 0
+}
+write_env() { # write_env <stack> KEY...   -> $STACKS/<stack>/.env, mode 600
+  local f="$STACKS/$1/.env"; shift
+  { echo "# Written by install.sh $(date -I). Mode 600, never commit."
+    for k in "$@"; do printf '%s=%s\n' "$k" "${V[$k]:-}"; done; } > "$f.tmp"
+  chmod 600 "$f.tmp"; mv "$f.tmp" "$f"; own "$f"
+}
+own() { [[ -n "$RENDER_ONLY" ]] || chown -R "$PUID:$PGID" "$@"; }
+
+compose_up() { # compose_up <stack> [service...]
+  [[ -n "$RENDER_ONLY" ]] && { ok "(render-only) would start $1 ${*:2}"; return; }
+  (cd "$STACKS/$1" && docker compose pull -q "${@:2}" && docker compose up -d "${@:2}") \
+    && ok "started $1${2:+ (${*:2})}"
+}
+wait_file() { # wait_file <path> <seconds>
+  local i; for ((i=0; i<$2; i+=3)); do [[ -s $1 ]] && return 0; sleep 3; done; return 1
+}
+
+# ---------------------------------------------------------------- preflight
+if [[ -z "$RENDER_ONLY" ]]; then
+  [[ $EUID -eq 0 ]] || die "run with sudo:  sudo ./install.sh"
+  TARGET_USER=${SUDO_USER:-}
+  [[ -n $TARGET_USER && $TARGET_USER != root ]] || die "run as your normal user with sudo (not from a root shell), so files are owned by you"
+  command -v apt-get >/dev/null || die "this installer expects Ubuntu/Debian"
+  USER_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
+else
+  mkdir -p "$RENDER_ONLY"; TARGET_USER=nas; USER_HOME="$RENDER_ONLY/home/nas"
+fi
+PUID=$(id -u "$TARGET_USER" 2>/dev/null || echo 1000); PGID=$(id -g "$TARGET_USER" 2>/dev/null || echo 1000)
+
+cat <<EOF
+
+${B}NAS stack installer${N}
+Sets up the Docker apps from this repo for ${B}$TARGET_USER${N} (uid $PUID).
+You'll pick what you want, and for each thing that needs a password, API key
+or token you'll get step-by-step instructions right when it's needed.
+Nothing is sent anywhere. Secrets are only written to .env files (mode 600)
+on this machine.
+EOF
+
+# ---------------------------------------------------------------- 1. choose parts
+step "1/8  What do you want to install?"
+say "  ${D}(the Docker socket proxy is always installed; other parts use it)${N}"
+yesno "Media server: Jellyfin + Seerr (requests)?" y && P_MEDIA=1 || P_MEDIA=
+yesno "Media management: Sonarr, Radarr, Lidarr, Bazarr, Prowlarr, FlareSolverr?" y && P_ARR=1 || P_ARR=
+yesno "Torrenting through a VPN: Gluetun (WireGuard) + qBittorrent?" y && P_VPN=1 || P_VPN=
+yesno "Homepage dashboard?" y && P_HOME=1 || P_HOME=
+yesno "Update control: Watchtower + Diun + Discord approval bot + apt approval units?" y && P_UPD=1 || P_UPD=
+yesno "Storage/RAID monitors: mdstat-api + storage-watcher (Discord alerts)?" y && P_MON=1 || P_MON=
+P_WEEKLY=; if [[ $P_MEDIA ]] && yesno "Weekly Discord report (storage, updates, Seerr requests)?" y; then P_WEEKLY=1; fi
+P_QBTX=; if [[ $P_VPN ]] && yesno "qBittorrent helpers: seeding alerts + dashboard stats?" y; then P_QBTX=1; fi
+yesno "Cloudflare Tunnel (public access to Jellyfin without opening ports)?" n && P_CF=1 || P_CF=
+yesno "Power-loss alert (Discord message after an unclean shutdown)?" y && P_PWR=1 || P_PWR=
+
+# ---------------------------------------------------------------- 2. dependencies
+step "2/8  Dependencies"
+MDSTAT_SKIP=
+if [[ -z "$RENDER_ONLY" ]]; then
+  have_pkg() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"; }
+  need=()
+  # curl/ca-certificates/gnupg: Docker + Tailscale install scripts and the power alert
+  # python3: daemon.json merge, apt-check/apt-apply   openssl: token generation
+  # iproute2: LAN IP detection   git: pulling updates to this repo later
+  for p in ca-certificates curl gnupg python3 openssl iproute2 git; do have_pkg "$p" || need+=("$p"); done
+  if ((${#need[@]})); then
+    say "  Missing packages: ${need[*]}"
+    yesno "Install them with apt?" y || die "these are required"
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}" >/dev/null
+  fi
+  ok "base packages present"
+
+  # Docker Engine + the compose v2 plugin
+  if ! command -v docker >/dev/null; then
+    yesno "Docker isn't installed. Install Docker CE (official get.docker.com script)?" y || die "Docker is required"
+    curl -fsSL https://get.docker.com | sh
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    say "  Docker is installed but 'docker compose' (v2) is missing."
+    apt-get update -qq
+    if apt-cache show docker-compose-plugin >/dev/null 2>&1; then cpkg=docker-compose-plugin   # docker-ce repo
+    elif apt-cache show docker-compose-v2 >/dev/null 2>&1; then cpkg=docker-compose-v2      # Ubuntu's docker.io
+    else cpkg=; fi
+    if [[ -n $cpkg ]]; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$cpkg" >/dev/null
+    else
+      # e.g. Debian's docker.io: no compose v2 package, so use Docker's documented
+      # manual plugin install (official release binary for this CPU).
+      arch=$(uname -m); case $arch in x86_64|aarch64|armv7l|ppc64le|s390x|riscv64) ;; *) die "no compose v2 build for CPU '$arch'";; esac
+      say "  No compose v2 package in apt; downloading the official plugin from github.com/docker/compose"
+      mkdir -p /usr/local/lib/docker/cli-plugins
+      curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+        "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${arch}"
+      chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose
+    fi
+    docker compose version >/dev/null 2>&1 || die "'docker compose' still isn't working; install Docker CE from https://get.docker.com"
+  fi
+  systemctl enable --now docker >/dev/null 2>&1 || true
+  docker info >/dev/null 2>&1 || die "the Docker daemon isn't running (check: systemctl status docker)"
+  ok "docker $(docker version -f '{{.Server.Version}}'), compose $(docker compose version --short)"
+
+  # Kernel features the containers bind-mount
+  if [[ $P_VPN ]]; then
+    [[ -c /dev/net/tun ]] || modprobe tun 2>/dev/null || true
+    [[ -c /dev/net/tun ]] || die "the VPN container needs /dev/net/tun and this machine doesn't provide it (Proxmox LXC: enable the TUN feature on the container; or skip the VPN part)"
+    echo tun > /etc/modules-load.d/nas-tun.conf
+    ok "/dev/net/tun available (tun module loads at boot)"
+  fi
+  if [[ $P_MON ]]; then
+    [[ -e /proc/mdstat ]] || modprobe md_mod 2>/dev/null || true
+    if [[ -e /proc/mdstat ]]; then
+      echo md_mod > /etc/modules-load.d/nas-md.conf
+      ok "/proc/mdstat available for the RAID monitor"
+    else
+      MDSTAT_SKIP=1; warn "no /proc/mdstat (md driver unavailable): skipping mdstat-api; storage-watcher still runs"
+    fi
+  fi
+
+  # Tailscale (optional remote access; its IP is offered as a default next)
+  if ! command -v tailscale >/dev/null; then
+    if yesno "Install Tailscale for remote access (optional)?" n; then
+      curl -fsSL https://tailscale.com/install.sh | sh
+      guide "Tailscale login" "A login link will be printed below. Open it in a browser and sign in" "The installer continues once this machine shows up in your tailnet"
+      tailscale up || warn "tailscale up didn't finish; run 'sudo tailscale up' later"
+    fi
+  elif ! tailscale ip -4 >/dev/null 2>&1; then
+    yesno "Tailscale is installed but not logged in. Log in now?" y && { tailscale up || warn "run 'sudo tailscale up' later"; }
+  fi
+else
+  ok "(render-only) skipping dependency checks"
+fi
+
+# ---------------------------------------------------------------- 3. settings
+step "3/8  Basic settings"
+DEF_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo America/New_York)
+DEF_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
+DEF_TS=$(tailscale ip -4 2>/dev/null | head -1 || true)
+ask TZ_NAME   "Time zone" "${DEF_TZ:-America/New_York}"
+ask DATA_DIR  "Data/media folder (your big disk or RAID mount)" /mnt/data
+ask APPDATA   "App config folder" "$USER_HOME/appdata"
+ask STACKS    "Compose stacks folder" "$USER_HOME/stacks"
+ask LAN_IP    "This machine's LAN IP" "${DEF_IP:-192.168.1.10}"
+ask TS_IP     "Tailscale IP (Enter = none, uses the LAN IP)" "${DEF_TS:-}"
+TZ_NAME=${V[TZ_NAME]} DATA_DIR=${V[DATA_DIR]} APPDATA=${V[APPDATA]} STACKS=${V[STACKS]}
+LAN_IP=${V[LAN_IP]} TS_IP=${V[TS_IP]:-${V[LAN_IP]}}
+if [[ -n "$RENDER_ONLY" ]]; then APPDATA="$RENDER_ONLY${APPDATA#$RENDER_ONLY}"; STACKS="$RENDER_ONLY${STACKS#$RENDER_ONLY}"; fi
+GH_USER=""; [[ $P_HOME ]] && { ask GH_USER "GitHub username for the dashboard bookmark (optional)" ""; GH_USER=${V[GH_USER]}; }
+
+if [[ -z "$RENDER_ONLY" ]] && ! mountpoint -q "$DATA_DIR"; then
+  warn "$DATA_DIR is not a separate mount. Fine for a test VM; on a real NAS mount your data disk/RAID there first."
+  yesno "Continue anyway?" y || exit 1
+fi
+
+# ---------------------------------------------------------------- 4. docker config + files
+step "4/8  Docker config and files"
+if [[ -z "$RENDER_ONLY" ]]; then
+  usermod -aG docker "$TARGET_USER" && ok "$TARGET_USER is in the docker group (log out/in to use docker without sudo)"
+  # live-restore: containers keep running while dockerd restarts (e.g. during docker-ce upgrades)
+  python3 - <<'PY'
+import json, os
+p = "/etc/docker/daemon.json"
+cfg = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}
+if cfg.get("live-restore") is not True:
+    cfg["live-restore"] = True
+    os.makedirs("/etc/docker", exist_ok=True)
+    json.dump(cfg, open(p, "w"), indent=2)
+    print("  set live-restore in /etc/docker/daemon.json")
+PY
+  systemctl reload docker 2>/dev/null || systemctl restart docker
+fi
+
+# Template a repo file for this machine: paths, uid/gid, time zone, IPs.
+render() { # render <src> <dst>
+  mkdir -p "$(dirname "$2")"
+  sed -e "s#/home/nas/appdata#${APPDATA}#g" \
+      -e "s#/home/nas/stacks#${STACKS}#g" \
+      -e "s#/mnt/data#${DATA_DIR}#" \
+      -e "s#PUID=1000#PUID=${PUID}#; s#PGID=1000#PGID=${PGID}#" \
+      -e "s#user: \"1000:1000\"#user: \"${PUID}:${PGID}\"#" \
+      -e "s#TZ=America/New_York#TZ=${TZ_NAME}#" \
+      -e "s#<NAS_LAN_IP>#${LAN_IP}#g; s#<NAS_TAILSCALE_IP>#${TS_IP}#g" \
+      -e "s#https://github.com/<your-username>#https://github.com/${GH_USER:-}#g" \
+      "$1" > "$2"
+}
+render_stack() { render "$REPO/stacks/$1/docker-compose.yml" "$STACKS/$1/docker-compose.yml"; load_env "$STACKS/$1/.env"; return 0; }
+
+mkdir -p "$STACKS" "$APPDATA"
+render_stack socket-proxy
+[[ $P_MEDIA ]] && { render_stack media
+  [[ -e /dev/dri || -n "$RENDER_ONLY" ]] || { sed -i '/^    devices:$/,+1d' "$STACKS/media/docker-compose.yml"; warn "no /dev/dri (no GPU in this VM): Jellyfin will transcode on the CPU"; }
+  mkdir -p "$APPDATA"/{jellyfin,seerr}; }
+[[ $P_ARR ]]   && { render_stack arr; mkdir -p "$APPDATA"/{prowlarr,sonarr,radarr,lidarr,bazarr}; }
+[[ $P_VPN ]]   && { render_stack pirate; mkdir -p "$APPDATA"/{gluetun,qbittorrent}; }
+[[ $P_HOME ]]  && { render_stack homepage; mkdir -p "$APPDATA/homemanager-images"; }
+[[ $P_UPD ]]   && { render_stack updates; mkdir -p "$APPDATA/diun/data"; render "$REPO/config/diun/diun.yml" "$APPDATA/diun/diun.yml"; }
+[[ $P_CF ]]    && render_stack cloudflared
+AUTO=()
+[[ $P_MON ]]    && { [[ $MDSTAT_SKIP ]] || AUTO+=(mdstat-api); AUTO+=(storage-watcher); }
+[[ $P_WEEKLY ]] && AUTO+=(weekly-report)
+[[ $P_QBTX ]]   && AUTO+=(qbt-seed-watcher qbt-stats-api)
+[[ $P_UPD ]]    && AUTO+=(update-bot)
+if ((${#AUTO[@]})); then
+  render_stack automation
+  for s in "${AUTO[@]}"; do
+    mkdir -p "$APPDATA/$s"; cp "$REPO"/services/"$s"/*.py "$APPDATA/$s/"
+  done
+  mkdir -p "$APPDATA"/{qbt-seed-watcher,storage-watcher,weekly-report}/data "$APPDATA"/update-bot/{botdata,data}
+fi
+if [[ -z "$RENDER_ONLY" ]]; then
+  for d in media/movies media/tv media/music downloads; do mkdir -p "$DATA_DIR/$d"; done
+  own "$APPDATA" "$STACKS" "$DATA_DIR/media" "$DATA_DIR/downloads"
+fi
+ok "compose files in $STACKS, app config in $APPDATA"
+
+# ---------------------------------------------------------------- 5. secrets you get from outside
+step "5/8  Accounts, tokens and webhooks"
+say "  ${D}Re-running? Press Enter at any prompt to keep the value you already have.${N}"
+
+if [[ $P_VPN ]]; then
+  ask VPN_PROVIDER "VPN provider (gluetun name: mullvad, protonvpn, airvpn, …)" mullvad
+  ask VPN_COUNTRY  "VPN server country" USA
+  sed -i -e "s#VPN_SERVICE_PROVIDER=mullvad#VPN_SERVICE_PROVIDER=${V[VPN_PROVIDER]}#" \
+         -e "s#SERVER_COUNTRIES=USA#SERVER_COUNTRIES=${V[VPN_COUNTRY]}#" "$STACKS/pirate/docker-compose.yml"
+  if [[ ${V[VPN_PROVIDER]} == mullvad ]]; then
+    guide "WireGuard key + address (Mullvad)" \
+      "Log in at https://mullvad.net/account" \
+      "Go to Downloads → WireGuard configuration (Linux)" \
+      "Click 'Generate key', pick any server/country, and download the .conf file" \
+      "Open the .conf in a text editor. You need two lines from [Interface]:" \
+      "  PrivateKey = …  (44 characters ending in '=')" \
+      "  Address    = 10.x.x.x/32  (use only the IPv4 part, before any comma)"
+  else
+    guide "WireGuard key + address (${V[VPN_PROVIDER]})" \
+      "Generate a WireGuard config in your VPN provider's account page" \
+      "Copy PrivateKey and the IPv4 Address from its [Interface] section" \
+      "Provider-specific notes: https://github.com/qdm12/gluetun-wiki/tree/main/setup/providers"
+  fi
+  ask_secret WIREGUARD_PRIVATE_KEY "WireGuard PrivateKey" '^[A-Za-z0-9+/]{43}=$'
+  ask_req WIREGUARD_ADDRESSES "WireGuard Address (IPv4/CIDR)" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$' 10.64.12.34/32
+fi
+
+if [[ $P_UPD || $P_MON || $P_WEEKLY || $P_QBTX || $P_PWR ]]; then
+  guide "Discord webhooks (alerts land in a Discord channel)" \
+    "In your Discord server: Server Settings → Integrations → Webhooks → New Webhook" \
+    "Pick the channel it should post in (one channel for everything is fine)" \
+    "Click 'Copy Webhook URL'. It starts with https://discord.com/api/webhooks/" \
+    "Repeat for each alert if you want them in separate channels"
+  [[ $P_UPD ]]    && ask_webhook DIUN_DISCORD_WEBHOOK "new image notifications (Diun)"
+  [[ $P_MON ]]    && ask_webhook STORAGE_WATCHER_DISCORD_WEBHOOK "disk-space alerts"
+  [[ $P_QBTX ]]   && ask_webhook SEED_WATCHER_DISCORD_WEBHOOK "torrent seeding alerts"
+  [[ $P_WEEKLY ]] && ask_webhook WEEKLY_REPORT_DISCORD_WEBHOOK "the weekly report"
+  [[ $P_PWR ]]    && ask_webhook POWER_STATUS_WEBHOOK "power-loss alerts"
+fi
+
+if [[ $P_UPD ]]; then
+  guide "Discord bot token (the update-approval bot)" \
+    "Go to https://discord.com/developers/applications → New Application → name it" \
+    "Open the Bot tab → Reset Token → Copy (shown once)" \
+    "Open OAuth2 → URL Generator: tick scope 'bot', then permissions View Channels, Send Messages, Embed Links, Read Message History" \
+    "Open the generated URL and add the bot to your server" \
+    "Create a text channel named exactly #updates. The bot posts there"
+  ask_secret UPDATE_BOT_TOKEN "Bot token" '^[A-Za-z0-9._-]{50,}$'
+  guide "Your Discord user ID (only these IDs can press Approve)" \
+    "Discord → User Settings → Advanced → turn on Developer Mode" \
+    "Right-click your own name → Copy User ID (a long number)" \
+    "Several people? Separate the IDs with commas"
+  ask_req APPROVER_IDS "Approver user ID(s)" '^[0-9]{15,20}(,[0-9]{15,20})*$' 123456789012345678
+  V[WATCHTOWER_HTTP_API_TOKEN]=${V[WATCHTOWER_HTTP_API_TOKEN]:-${V[WATCHTOWER_TOKEN]:-$(openssl rand -hex 24)}}
+  V[WATCHTOWER_TOKEN]=${V[WATCHTOWER_HTTP_API_TOKEN]}
+  V[WATCHTOWER_URL]=${V[WATCHTOWER_URL]:-http://${LAN_IP}:8012}
+  ok "generated a Watchtower API token (shared by Watchtower and the bot)"
+fi
+
+if [[ $P_CF ]]; then
+  guide "Cloudflare Tunnel token (needs a domain on Cloudflare)" \
+    "Go to https://one.dash.cloudflare.com → Networks → Tunnels → Create a tunnel → Cloudflared" \
+    "Name it (e.g. 'nas') → Save" \
+    "On 'Install and run a connector' pick Docker, then copy only the long token after '--token' (starts with eyJ)" \
+    "Next → Public Hostname: subdomain 'jellyfin', your domain, Service HTTP → host.docker.internal:8096 → Save"
+  ask_secret TUNNEL_TOKEN "Tunnel token" '^eyJ[A-Za-z0-9_=-]+$'
+fi
+
+# phase-1 .env files (the apps themselves don't need keys yet)
+[[ $P_VPN ]] && write_env pirate WIREGUARD_PRIVATE_KEY WIREGUARD_ADDRESSES
+[[ $P_UPD ]] && write_env updates WATCHTOWER_HTTP_API_TOKEN DIUN_DISCORD_WEBHOOK
+[[ $P_CF ]]  && write_env cloudflared TUNNEL_TOKEN
+
+# ---------------------------------------------------------------- 6. start the apps
+step "6/8  Starting the apps"
+compose_up socket-proxy
+[[ $P_VPN ]]   && compose_up pirate
+[[ $P_ARR ]]   && compose_up arr
+[[ $P_MEDIA ]] && compose_up media
+[[ $P_UPD ]]   && compose_up updates
+[[ $P_CF ]]    && compose_up cloudflared
+
+# ---------------------------------------------------------------- 7. keys the apps generate
+step "7/8  API keys from the apps"
+arr_key() { # arr_key <app> -> reads <ApiKey> from the app's config.xml
+  local f="$APPDATA/$1/config.xml"
+  if [[ -n "$RENDER_ONLY" ]]; then echo "RENDERED_$1"; return; fi
+  wait_file "$f" 120 || { warn "$1 hasn't written its config yet"; return; }
+  sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p' "$f" | head -1
+}
+if [[ $P_ARR ]]; then
+  say "  Sonarr, Radarr, Lidarr and Prowlarr create their API keys on first start. Reading them…"
+  for app in sonarr radarr lidarr prowlarr; do
+    k=$(arr_key $app); up=${app^^}
+    if [[ -n $k ]]; then V[HOMEPAGE_VAR_${up}_KEY]=$k; ok "$app key found"
+    else guide "$app API key" "Open http://$LAN_IP:$(case $app in sonarr) echo 8989;; radarr) echo 7878;; lidarr) echo 8686;; prowlarr) echo 9696;; esac)" "Settings → General → Security → API Key → copy"
+         ask_secret "HOMEPAGE_VAR_${up}_KEY" "$app API key" '^[a-f0-9]{32}$'; fi
+  done
+  bz="$APPDATA/bazarr/config/config.yaml"
+  if [[ -z "$RENDER_ONLY" ]] && wait_file "$bz" 120; then
+    k=$(awk '/^auth:/{f=1;next} f&&/^[^ ]/{f=0} f&&/apikey:/{print $2; exit}' "$bz")
+    [[ -n $k ]] && { V[HOMEPAGE_VAR_BAZARR_KEY]=$k; ok "bazarr key found"; }
+  fi
+  [[ -n ${V[HOMEPAGE_VAR_BAZARR_KEY]:-} ]] || { guide "Bazarr API key" "Open http://$LAN_IP:6767" "Settings → General → Security → API Key → copy"; ask_secret HOMEPAGE_VAR_BAZARR_KEY "Bazarr API key" '^[a-f0-9]{32}$'; }
+fi
+
+if [[ $P_VPN ]]; then
+  tmp=""; [[ -z "$RENDER_ONLY" ]] && { sleep 5; tmp=$(docker logs qbittorrent 2>&1 | sed -n 's/.*temporary password is provided for this session: *//p' | tail -1); }
+  guide "qBittorrent login (you choose it)" \
+    "Open http://$LAN_IP:8080 (it can take a minute while the VPN connects)" \
+    "Log in as 'admin'${tmp:+ with the temporary password: $tmp}${tmp:- (temporary password: run 'docker logs qbittorrent')}" \
+    "Tools → Options → WebUI → Authentication: set your own username and password → Save" \
+    "While there, Downloads → Default Save Path: /data/downloads"
+  pause
+  ask QBT_USER "qBittorrent username" admin
+  ask_secret QBT_PASS "qBittorrent password"
+  V[HOMEPAGE_VAR_QBITTORRENT_PASSWORD]=${V[QBT_PASS]}
+  V[QBT_URL]=${V[QBT_URL]:-http://${LAN_IP}:8080}
+fi
+
+if [[ $P_MEDIA ]]; then
+  guide "Jellyfin API key" \
+    "Open http://$LAN_IP:8096 and finish the setup wizard (admin user; add libraries /data/media/movies, /data/media/tv, /data/media/music)" \
+    "Dashboard (☰ → Dashboard) → API Keys → + → name it 'homepage' → copy the key"
+  ask_secret HOMEPAGE_VAR_JELLYFIN_KEY "Jellyfin API key" '^[a-f0-9]{32}$'
+  guide "Seerr API key" \
+    "Open http://$LAN_IP:5055 → sign in with Jellyfin (server http://$LAN_IP:8096)" \
+    "Finish setup (connect Sonarr/Radarr if you installed them, using their keys)" \
+    "Settings → General → API Key → copy"
+  ask_secret SEERR_KEY "Seerr API key" '^[A-Za-z0-9=+/]{20,}$'
+  V[HOMEPAGE_VAR_SEERR_KEY]=${V[SEERR_KEY]}
+  V[SEERR_URL]=${V[SEERR_URL]:-http://${LAN_IP}:5055}
+fi
+
+# ---------------------------------------------------------------- 8. dashboard, automation, host units
+step "8/8  Dashboard, automation and host services"
+if [[ $P_HOME ]]; then
+  for f in "$REPO"/config/homepage/*; do render "$f" "$APPDATA/homemanager/$(basename "$f")"; done
+  sed -i "s#^\(          username:\) admin\$#\1 ${V[QBT_USER]:-admin}#" "$APPDATA/homemanager/services.yaml"
+  own "$APPDATA/homemanager"
+  write_env homepage HOMEPAGE_VAR_JELLYFIN_KEY HOMEPAGE_VAR_SEERR_KEY HOMEPAGE_VAR_SONARR_KEY HOMEPAGE_VAR_RADARR_KEY \
+    HOMEPAGE_VAR_LIDARR_KEY HOMEPAGE_VAR_BAZARR_KEY HOMEPAGE_VAR_PROWLARR_KEY HOMEPAGE_VAR_QBITTORRENT_PASSWORD
+  compose_up homepage
+fi
+
+if ((${#AUTO[@]})); then
+  # compose checks ${VAR:?} for the whole file, even for services you didn't pick
+  V[APPROVER_IDS]=${V[APPROVER_IDS]:-unused}
+  write_env automation QBT_URL QBT_USER QBT_PASS SEED_WATCHER_DISCORD_WEBHOOK STORAGE_WATCHER_DISCORD_WEBHOOK \
+    WEEKLY_REPORT_DISCORD_WEBHOOK SEERR_URL SEERR_KEY UPDATE_BOT_TOKEN WATCHTOWER_URL WATCHTOWER_TOKEN APPROVER_IDS
+  [[ $P_UPD && ! -d $STACKS/pirate ]] && mkdir -p "$STACKS/pirate"   # bot mounts it read-only
+  compose_up automation "${AUTO[@]}"
+fi
+
+install_unit() { # install_unit <file> -> /etc/systemd/system, templated
+  [[ -n "$RENDER_ONLY" ]] && { render "$REPO/host/systemd/$1" "$RENDER_ONLY/etc/systemd/system/$1"; return; }
+  render "$REPO/host/systemd/$1" "/etc/systemd/system/$1"; chmod 644 "/etc/systemd/system/$1"
+}
+install_bin() { # install_bin <file> -> /usr/local/bin, root-owned 755
+  local dst=/usr/local/bin/$1; [[ -n "$RENDER_ONLY" ]] && dst="$RENDER_ONLY/usr/local/bin/$1"
+  render "$REPO/host/bin/$1" "$dst"; [[ -n "$RENDER_ONLY" ]] || { chown root:root "$dst"; chmod 755 "$dst"; }
+}
+
+if [[ $P_UPD ]]; then
+  install_bin apt-check.sh; install_bin apt-apply.sh
+  for u in apt-check.service apt-check.timer apt-apply.service apt-apply.path; do install_unit $u; done
+  if [[ -z "$RENDER_ONLY" ]]; then
+    systemctl daemon-reload
+    systemctl enable --now apt-check.timer apt-apply.path >/dev/null 2>&1
+    systemctl start apt-check.service
+  fi
+  ok "apt check (every 6h) + approval-triggered apt upgrade installed"
+fi
+
+if [[ $P_PWR ]]; then
+  install_bin power-status-check.sh
+  install_unit power-status.service
+  mkdir -p "${RENDER_ONLY}/etc/systemd/system/power-status.service.d"
+  cp "$REPO/host/systemd/power-status.service.d/webhook.conf" "${RENDER_ONLY}/etc/systemd/system/power-status.service.d/"
+  if [[ -z "$RENDER_ONLY" ]]; then
+    (umask 077; printf 'POWER_STATUS_WEBHOOK=%s\n' "${V[POWER_STATUS_WEBHOOK]}" > /etc/power-status.env)
+    chown root:root /etc/power-status.env; chmod 600 /etc/power-status.env
+    systemctl daemon-reload; systemctl enable --now power-status.service >/dev/null 2>&1
+  fi
+  ok "power-loss alert installed (webhook in /etc/power-status.env, root-only)"
+fi
+
+# ---------------------------------------------------------------- done
+url() { printf '  %-14s http://%s:%s\n' "$1" "$LAN_IP" "$2"; }
+step "Done"
+[[ $P_HOME ]]  && url Homepage 3000
+[[ $P_MEDIA ]] && { url Jellyfin 8096; url Seerr 5055; }
+[[ $P_ARR ]]   && { url Sonarr 8989; url Radarr 7878; url Lidarr 8686; url Bazarr 6767; url Prowlarr 9696; }
+[[ $P_VPN ]]   && url qBittorrent 8080
+say ""; say "  Next steps:"
+if [[ $P_ARR ]]; then
+  say "  • In Prowlarr add your indexers, then Settings → Apps → add Sonarr/Radarr/Lidarr (each app's key: Settings → General)"
+  say "  • In Sonarr/Radarr/Lidarr add qBittorrent as the download client (host $LAN_IP, port 8080) and root folders under /data/media"
+fi
+[[ $P_UPD ]] && say "  • The bot posts in #updates when packages or images have updates; press Approve to apply"
+say "  • Re-run ${B}sudo ./install.sh${N} any time to add parts or change keys"
+say "  • Secrets live in $STACKS/*/.env (mode 600). Don't commit them."
+[[ -n "$RENDER_ONLY" ]] && say "  (render-only: files written under $RENDER_ONLY)"
+exit 0

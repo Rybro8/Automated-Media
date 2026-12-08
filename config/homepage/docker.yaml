@@ -1,0 +1,8 @@
+---
+# For configuration options and examples, please see:
+# https://gethomepage.dev/configs/docker/
+
+# Read-only filtered proxy (~/stacks/socket-proxy); no raw socket in this container.
+my-docker:
+  host: socket-proxy
+  port: 2375

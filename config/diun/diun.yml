@@ -1,0 +1,15 @@
+watch:
+  schedule: "0 */6 * * *"
+  workers: 10
+  jitter: 30s
+
+defaults:
+  watchRepo: false
+  notifyOn:
+    - new
+    - update
+
+# notif: Discord webhook comes from DIUN_NOTIF_DISCORD_WEBHOOKURL (~/stacks/updates/.env)
+providers:
+  docker:
+    watchByDefault: true

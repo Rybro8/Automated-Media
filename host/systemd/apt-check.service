@@ -1,0 +1,6 @@
+[Unit]
+Description=Check for available apt package updates
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/apt-check.sh

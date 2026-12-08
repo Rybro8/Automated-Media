@@ -1,0 +1,41 @@
+---
+# For configuration options and examples, please see:
+# https://gethomepage.dev/configs/settings/
+
+title: Home Manager
+theme: dark
+color: slate
+headerStyle: boxed
+iconStyle: theme
+useEqualHeights: true
+preloadAllWidgets: true
+
+background:
+  image: /images/background.jpg
+  blur: sm
+  saturate: 100
+  brightness: 55
+  opacity: 45
+
+cardBlur: xl
+
+layout:
+  Media:
+    style: row
+    columns: 2
+  Media Management:
+    style: row
+    columns: 3
+  Downloads:
+    style: row
+    columns: 3
+  Infrastructure:
+    style: row
+    columns: 3
+  Remote (Tailscale):
+    style: row
+    columns: 4
+
+providers:
+  openweathermap: openweathermapapikey
+  weatherapi: weatherapiapikey

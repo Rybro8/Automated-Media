@@ -1,0 +1,81 @@
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Fira+Code:wght@400;500;700&display=swap');
+
+:root {
+  --cyber-cyan: #00f3ff;
+  --cyber-magenta: #ff00e6;
+  --cyber-yellow: #f6f000;
+  --card-bg: rgba(8, 8, 18, 0.72);
+}
+
+body {
+  font-family: 'Fira Code', monospace !important;
+}
+
+.card {
+  border: 1px solid var(--cyber-cyan) !important;
+  background-color: var(--card-bg) !important;
+  box-shadow: 0 0 10px rgba(0, 243, 255, 0.12) !important;
+  transition: all 0.2s ease;
+}
+
+.card:hover {
+  box-shadow: 0 0 20px rgba(0, 243, 255, 0.4) !important;
+  transform: translateY(-2px);
+  border-color: var(--cyber-magenta) !important;
+}
+
+.section-title {
+  font-family: 'Orbitron', 'Fira Code', monospace !important;
+  color: var(--cyber-magenta) !important;
+  text-shadow: 0 0 10px var(--cyber-magenta);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 700;
+  border-bottom: 2px solid var(--cyber-magenta);
+  display: inline-block;
+  margin-bottom: 1rem !important;
+}
+
+.graph-bar-filler {
+  background: linear-gradient(90deg, var(--cyber-cyan), var(--cyber-magenta)) !important;
+  box-shadow: 0 0 8px var(--cyber-cyan);
+}
+
+.text-xs {
+  font-family: 'Fira Code', monospace !important;
+  color: var(--cyber-cyan) !important;
+}
+
+a {
+  transition: color 0.15s ease, text-shadow 0.15s ease;
+}
+
+a:hover {
+  color: var(--cyber-magenta) !important;
+  text-shadow: 0 0 8px var(--cyber-magenta);
+}
+
+input {
+  font-family: 'Fira Code', monospace !important;
+  background: rgba(5, 6, 15, 0.85) !important;
+  border: 1px solid rgba(0, 243, 255, 0.35) !important;
+  color: var(--cyber-cyan) !important;
+  box-shadow: 0 0 10px rgba(0, 243, 255, 0.15);
+}
+
+input::placeholder {
+  color: rgba(0, 243, 255, 0.5) !important;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--cyber-cyan);
+  box-shadow: 0 0 10px var(--cyber-cyan);
+  border-radius: 6px;
+}

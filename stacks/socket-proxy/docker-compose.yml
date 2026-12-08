@@ -1,0 +1,63 @@
+# Filtered, read-only Docker API proxies, so read-only consumers never get the
+# raw socket (raw socket access = root on the host).
+#
+#   socket-proxy       containers + images (GET only)  -> homepage, diun
+#   socket-proxy-logs  containers + logs   (GET only)  -> weekly-report
+#
+# No published ports; each listens on its own internal (no-egress) network.
+#
+# Self-heal: a docker-ce upgrade recreates /var/run/docker.sock, and a running
+# container keeps the old (dead) one in its bind mount. The healthcheck pings
+# the daemon through the proxy and, on failure, stops haproxy (PID 1); the
+# restart policy then brings the container back with a fresh mount.
+x-proxy: &proxy
+  image: lscr.io/linuxserver/socket-proxy:latest
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /run
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  mem_limit: 64m
+  pids_limit: 100
+  volumes:
+    - /var/run/docker.sock:/var/run/docker.sock:ro
+  healthcheck:
+    test: ["CMD-SHELL", "wget -q -T 5 -O /dev/null http://127.0.0.1:2375/_ping || kill 1"]
+    interval: 30s
+    timeout: 10s
+    retries: 1
+    start_period: 10s
+
+services:
+  socket-proxy:
+    <<: *proxy
+    container_name: socket-proxy
+    environment:
+      - CONTAINERS=1
+      - IMAGES=1
+      - EVENTS=0
+      - POST=0
+    networks:
+      - socket-proxy
+
+  socket-proxy-logs:
+    <<: *proxy
+    container_name: socket-proxy-logs
+    environment:
+      - CONTAINERS=1
+      - ALLOW_LOGS=1
+      - EVENTS=0
+      - POST=0
+    networks:
+      - socket-proxy-logs
+
+networks:
+  socket-proxy:
+    name: socket-proxy
+    internal: true
+  socket-proxy-logs:
+    name: socket-proxy-logs
+    internal: true

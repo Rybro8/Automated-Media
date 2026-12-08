@@ -1,0 +1,48 @@
+# VPN-routed torrent stack. Secrets live in .env next to this file (mode 600).
+# Watchtower must NOT update these: recreating gluetun breaks qbittorrent's
+# shared network namespace. update-bot runs `docker compose pull && up -d` here
+# after Watchtower finishes instead.
+services:
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "8080:8080"   # qBittorrent WebUI
+    volumes:
+      - /home/nas/appdata/gluetun:/gluetun
+    environment:
+      - VPN_SERVICE_PROVIDER=mullvad
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY:?set WIREGUARD_PRIVATE_KEY in .env}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES:?set WIREGUARD_ADDRESSES in .env}
+      - SERVER_COUNTRIES=USA
+      - BLOCK_MALICIOUS=on
+      - BLOCK_ADS=on
+      - BLOCK_SURVEILLANCE=on
+      - TZ=America/New_York
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
+    restart: unless-stopped
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=America/New_York
+      - WEBUI_PORT=8080
+    volumes:
+      - /home/nas/appdata/qbittorrent:/config
+      - /mnt/data:/data
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
+    restart: unless-stopped

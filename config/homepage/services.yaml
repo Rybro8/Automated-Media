@@ -1,0 +1,241 @@
+---
+# For configuration options and examples, please see:
+# https://gethomepage.dev/configs/services/
+
+- Media:
+    - Jellyfin:
+        icon: jellyfin.png
+        href: http://<NAS_LAN_IP>:8096
+        description: Media server
+        server: my-docker
+        container: jellyfin
+        widget:
+          type: jellyfin
+          url: http://<NAS_LAN_IP>:8096
+          key: "{{HOMEPAGE_VAR_JELLYFIN_KEY}}"
+          version: 2
+
+    - Seerr:
+        icon: jellyseerr.png
+        href: http://<NAS_LAN_IP>:5055
+        description: Media requests
+        server: my-docker
+        container: seerr
+        widget:
+          type: jellyseerr
+          url: http://<NAS_LAN_IP>:5055
+          key: "{{HOMEPAGE_VAR_SEERR_KEY}}"
+
+- Media Management:
+    - Sonarr:
+        icon: sonarr.png
+        href: http://<NAS_LAN_IP>:8989
+        description: TV show management
+        server: my-docker
+        container: sonarr
+        widget:
+          type: sonarr
+          url: http://<NAS_LAN_IP>:8989
+          key: "{{HOMEPAGE_VAR_SONARR_KEY}}"
+
+    - Radarr:
+        icon: radarr.png
+        href: http://<NAS_LAN_IP>:7878
+        description: Movie management
+        server: my-docker
+        container: radarr
+        widget:
+          type: radarr
+          url: http://<NAS_LAN_IP>:7878
+          key: "{{HOMEPAGE_VAR_RADARR_KEY}}"
+
+    - Lidarr:
+        icon: lidarr.png
+        href: http://<NAS_LAN_IP>:8686
+        description: Music management
+        server: my-docker
+        container: lidarr
+        widget:
+          type: lidarr
+          url: http://<NAS_LAN_IP>:8686
+          key: "{{HOMEPAGE_VAR_LIDARR_KEY}}"
+
+    - Bazarr:
+        icon: bazarr.png
+        href: http://<NAS_LAN_IP>:6767
+        description: Subtitle management
+        server: my-docker
+        container: bazarr
+        widget:
+          type: bazarr
+          url: http://<NAS_LAN_IP>:6767
+          key: "{{HOMEPAGE_VAR_BAZARR_KEY}}"
+
+    - Prowlarr:
+        icon: prowlarr.png
+        href: http://<NAS_LAN_IP>:9696
+        description: Indexer management
+        server: my-docker
+        container: prowlarr
+        widget:
+          type: prowlarr
+          url: http://<NAS_LAN_IP>:9696
+          key: "{{HOMEPAGE_VAR_PROWLARR_KEY}}"
+
+- Downloads:
+    - qBittorrent:
+        icon: qbittorrent.png
+        href: http://<NAS_LAN_IP>:8080
+        description: Torrent client (via VPN)
+        server: my-docker
+        container: qbittorrent
+        widget:
+          type: qbittorrent
+          url: http://<NAS_LAN_IP>:8080
+          username: admin
+          password: "{{HOMEPAGE_VAR_QBITTORRENT_PASSWORD}}"
+
+    - Torrent Breakdown:
+        icon: qbittorrent.png
+        href: http://<NAS_LAN_IP>:8080
+        description: Downloading / seeding / failed / by category
+        widget:
+          type: customapi
+          url: http://<NAS_LAN_IP>:8011/
+          display: list
+          mappings:
+            - field: downloading
+              label: Downloading
+              format: number
+            - field: seeding
+              label: Seeding
+              format: number
+            - field: failed
+              label: Failed
+              format: number
+            - field: paused
+              label: Paused
+              format: number
+            - field: movies
+              label: Movies
+              format: number
+            - field: tv
+              label: TV
+              format: number
+            - field: music
+              label: Music
+              format: number
+
+    - Gluetun:
+        icon: gluetun.png
+        href: http://<NAS_LAN_IP>:8080
+        description: VPN gateway for qBittorrent
+        server: my-docker
+        container: gluetun
+
+    - FlareSolverr:
+        icon: flaresolverr.png
+        href: http://<NAS_LAN_IP>:8191
+        description: Cloudflare bypass proxy for indexers
+        server: my-docker
+        container: flaresolverr
+
+- Infrastructure:
+    - Portainer:
+        icon: portainer.png
+        href: https://<NAS_LAN_IP>:9443
+        description: Docker container management
+        server: my-docker
+        container: portainer
+
+    - Cockpit:
+        icon: cockpit.png
+        href: https://<NAS_LAN_IP>:9090
+        description: Server system administration
+
+    - Scrutiny:
+        icon: scrutiny.png
+        href: http://<NAS_LAN_IP>:8081
+        description: Drive S.M.A.R.T. health & temperature
+        server: my-docker
+        container: scrutiny
+        widget:
+          type: scrutiny
+          url: http://<NAS_LAN_IP>:8081
+
+    - RAID Status:
+        icon: mdadm.png
+        href: https://<NAS_LAN_IP>:9090/storage
+        description: md127 (RAID1) array health
+        widget:
+          type: customapi
+          url: http://<NAS_LAN_IP>:8010/
+          mappings:
+            - field: health
+              label: Status
+              format: text
+            - field: active_devices
+              label: Active
+              format: number
+            - field: total_devices
+              label: Total
+              format: number
+            - field: status_string
+              label: Devices
+              format: text
+
+- Remote (Tailscale):
+    - Jellyfin:
+        icon: jellyfin.png
+        href: http://<NAS_TAILSCALE_IP>:8096
+        description: Media server (Tailscale)
+
+    - Seerr:
+        icon: jellyseerr.png
+        href: http://<NAS_TAILSCALE_IP>:5055
+        description: Media requests (Tailscale)
+
+    - Sonarr:
+        icon: sonarr.png
+        href: http://<NAS_TAILSCALE_IP>:8989
+        description: TV show management (Tailscale)
+
+    - Radarr:
+        icon: radarr.png
+        href: http://<NAS_TAILSCALE_IP>:7878
+        description: Movie management (Tailscale)
+
+    - Lidarr:
+        icon: lidarr.png
+        href: http://<NAS_TAILSCALE_IP>:8686
+        description: Music management (Tailscale)
+
+    - Bazarr:
+        icon: bazarr.png
+        href: http://<NAS_TAILSCALE_IP>:6767
+        description: Subtitle management (Tailscale)
+
+    - Prowlarr:
+        icon: prowlarr.png
+        href: http://<NAS_TAILSCALE_IP>:9696
+        description: Indexer management (Tailscale)
+
+    - qBittorrent:
+        icon: qbittorrent.png
+        href: http://<NAS_TAILSCALE_IP>:8080
+        description: Torrent client (Tailscale)
+
+    - Portainer:
+        icon: portainer.png
+        href: https://<NAS_TAILSCALE_IP>:9443
+        description: Docker container management (Tailscale)
+
+    - Cockpit:
+        icon: cockpit.png
+        href: https://<NAS_TAILSCALE_IP>:9090
+        description: Server system administration (Tailscale)
+
+    - Scrutiny:
+        icon: scrutiny.png
+        href: http://<NAS_TAILSCALE_IP>:8081
+        description: Drive S.M.A.R.T. health & temperature (Tailscale)

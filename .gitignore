@@ -1,0 +1,16 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+id_*
+# state / backups from the live box
+data/
+botdata/
+*.bak*
+*.pre-*
+inspect-backup.json
+# tooling output
+graphify-out/
+__pycache__/

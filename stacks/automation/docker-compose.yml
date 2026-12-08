@@ -1,0 +1,98 @@
+# Homegrown automation containers. Secrets live in .env next to this file.
+services:
+  mdstat-api:
+    image: "python:3-alpine"
+    container_name: "mdstat-api"
+    restart: "unless-stopped"
+    network_mode: "bridge"
+    working_dir: "/app"
+    command: ["python", "mdstat_api.py"]
+    ports:
+      - "8010:8000/tcp"
+    volumes:
+      - "/home/nas/appdata/mdstat-api/mdstat_api.py:/app/mdstat_api.py:ro"
+      - "/proc/mdstat:/host/mdstat:ro"
+  qbt-seed-watcher:
+    image: "python:3-alpine"
+    container_name: "qbt-seed-watcher"
+    restart: "unless-stopped"
+    network_mode: "bridge"
+    working_dir: "/app"
+    command: ["python", "qbt_seed_watcher.py"]
+    volumes:
+      - "/home/nas/appdata/qbt-seed-watcher/data:/data"
+      - "/home/nas/appdata/qbt-seed-watcher/qbt_seed_watcher.py:/app/qbt_seed_watcher.py:ro"
+    environment:
+      QBT_URL: ${QBT_URL}
+      QBT_USER: ${QBT_USER}
+      QBT_PASS: ${QBT_PASS}
+      DISCORD_WEBHOOK: ${SEED_WATCHER_DISCORD_WEBHOOK}
+  qbt-stats-api:
+    image: "python:3-alpine"
+    container_name: "qbt-stats-api"
+    restart: "unless-stopped"
+    network_mode: "bridge"
+    working_dir: "/app"
+    command: ["python", "qbt_stats_api.py"]
+    ports:
+      - "8011:8000/tcp"
+    volumes:
+      - "/home/nas/appdata/qbt-stats-api/qbt_stats_api.py:/app/qbt_stats_api.py:ro"
+    environment:
+      QBT_URL: ${QBT_URL}
+      QBT_USER: ${QBT_USER}
+      QBT_PASS: ${QBT_PASS}
+  storage-watcher:
+    image: "python:3-alpine"
+    container_name: "storage-watcher"
+    restart: "unless-stopped"
+    network_mode: "bridge"
+    working_dir: "/app"
+    command: ["python", "storage_watcher.py"]
+    volumes:
+      - "/home/nas/appdata/storage-watcher/data:/data"
+      - "/home/nas/appdata/storage-watcher/storage_watcher.py:/app/storage_watcher.py:ro"
+      - "/mnt/data:/mnt/data:ro"
+    environment:
+      DISCORD_WEBHOOK: ${STORAGE_WATCHER_DISCORD_WEBHOOK}
+  weekly-report:
+    image: "python:3-alpine"
+    container_name: "weekly-report"
+    restart: "unless-stopped"
+    networks:
+      - default
+      - socket-proxy-logs
+    working_dir: "/app"
+    command: ["sh", "-c", "apk add --no-cache docker-cli >/dev/null 2>&1 && python weekly_report.py"]
+    volumes:
+      - "/home/nas/appdata/weekly-report/data:/data"
+      - "/home/nas/appdata/weekly-report/weekly_report.py:/app/weekly_report.py:ro"
+      - "/mnt/data:/mnt/data:ro"
+    environment:
+      # Reads diun logs via the logs-only proxy (~/stacks/socket-proxy).
+      DOCKER_HOST: tcp://socket-proxy-logs:2375
+      DISCORD_WEBHOOK: ${WEEKLY_REPORT_DISCORD_WEBHOOK}
+      SEERR_URL: ${SEERR_URL}
+      SEERR_KEY: ${SEERR_KEY}
+  update-bot:
+    image: "python:3-alpine"
+    container_name: "update-bot"
+    restart: "unless-stopped"
+    network_mode: "bridge"
+    working_dir: "/app"
+    command: ["sh", "-c", "apk add --no-cache docker-cli docker-cli-compose >/dev/null 2>&1 && pip install --no-cache-dir discord.py >/dev/null 2>&1 && python update_bot.py"]
+    volumes:
+      - "/home/nas/appdata/update-bot/botdata:/data"
+      - "/home/nas/appdata/update-bot/data:/host-data"
+      - "/home/nas/appdata/update-bot/update_bot.py:/app/update_bot.py:ro"
+      - "/home/nas/stacks/pirate:/stacks/pirate:ro"
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+    environment:
+      BOT_TOKEN: ${UPDATE_BOT_TOKEN}
+      WATCHTOWER_URL: ${WATCHTOWER_URL}
+      WATCHTOWER_TOKEN: ${WATCHTOWER_TOKEN}
+      APPROVER_IDS: ${APPROVER_IDS:?set APPROVER_IDS in .env}
+
+networks:
+  socket-proxy-logs:
+    external: true

@@ -1,0 +1,23 @@
+# Homepage dashboard. Widget API keys live in .env as HOMEPAGE_VAR_* and are
+# referenced from services.yaml as "{{HOMEPAGE_VAR_...}}".
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:latest
+    container_name: homepage
+    ports:
+      - "3000:3000"
+    env_file: .env
+    environment:
+      - HOMEPAGE_ALLOWED_HOSTS=<NAS_LAN_IP>:3000,<NAS_TAILSCALE_IP>:3000
+    volumes:
+      - /home/nas/appdata/homemanager:/app/config
+      - /home/nas/appdata/homemanager-images:/app/public/images:ro
+    networks:
+      - default
+      - socket-proxy
+    restart: unless-stopped
+
+# Docker access goes through the read-only proxy in ~/stacks/socket-proxy.
+networks:
+  socket-proxy:
+    external: true
