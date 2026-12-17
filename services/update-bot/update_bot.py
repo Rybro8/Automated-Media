@@ -18,7 +18,8 @@ WATCHTOWER_TOKEN = os.environ["WATCHTOWER_TOKEN"]
 # image: a short timeout lets apt start mid-update.
 WATCHTOWER_TIMEOUT = int(os.environ.get("WATCHTOWER_TIMEOUT", "3600"))
 # Stacks Watchtower must not touch (gluetun + qbittorrent share a network
-# namespace). Updated with docker compose after Watchtower finishes.
+# namespace). Updated after Watchtower finishes: through Portainer when it owns the
+# stacks (so edits made there are kept), otherwise with docker compose.
 COMPOSE_STACKS = [s for s in os.environ.get("COMPOSE_STACKS", "/stacks/pirate").split(",") if s]
 
 DATA_DIR = "/data"
@@ -97,13 +98,17 @@ def get_os_updates():
 
 
 def update_compose_stacks():
-    """docker compose pull + up -d for each COMPOSE_STACKS dir. Returns (ok, msg)."""
+    """Pull + redeploy each COMPOSE_STACKS stack. Returns (ok, msg)."""
     done = []
     for path in COMPOSE_STACKS:
         name = os.path.basename(path.rstrip("/"))
         base = ["docker", "compose", "-p", name, "--project-directory", path,
                 "-f", f"{path}/docker-compose.yml"]
-        for args, timeout in ((["pull"], 1800), (["up", "-d"], 600)):
+        steps = ((["pull"], 1800), (["up", "-d"], 600))
+        if os.environ.get("PT_TOKEN"):
+            base = ["python", "/app/portainer_stacks.py"]
+            steps = ((["redeploy", name], 2400),)
+        for args, timeout in steps:
             try:
                 r = subprocess.run(base + args, capture_output=True, text=True, timeout=timeout)
             except Exception as e:

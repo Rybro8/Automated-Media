@@ -1,7 +1,7 @@
 # Portainer CE: Docker management UI (https://<NAS_LAN_IP>:9443).
-# Manage the other stacks from their on-disk compose files (~/stacks/<name>);
-# Portainer shows them as "limited" external stacks, which is intended: the
-# repo stays the source of truth (see README, Design choices).
+# Started first with docker compose; install.sh then creates every other stack through
+# Portainer's API, so you can edit, stop and redeploy them there. Portainer can't own
+# its own stack, so "portainer" itself is the one that shows as "Limited".
 #
 # Needs the real Docker socket (it changes containers), like watchtower/update-bot,
 # so whoever owns its admin account effectively has root on this box.

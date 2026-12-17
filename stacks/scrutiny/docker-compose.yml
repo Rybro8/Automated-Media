@@ -1,0 +1,22 @@
+# Scrutiny: S.M.A.R.T. disk health (http://<NAS_LAN_IP>:8081). Scans nightly.
+# install.sh replaces the device list with this machine's disks. Docker won't start
+# the container if a listed disk is gone: after adding or removing a disk, re-run
+# install.sh or edit the list. NVMe drives are listed as /dev/nvme0 (not nvme0n1)
+# and also need the SYS_ADMIN capability (install.sh adds it).
+services:
+  scrutiny:
+    image: ghcr.io/analogj/scrutiny:latest-omnibus
+    container_name: scrutiny
+    cap_add:
+      - SYS_RAWIO
+    ports:
+      - "8081:8080"
+    volumes:
+      - /run/udev:/run/udev:ro
+      - /home/nas/appdata/scrutiny/config:/opt/scrutiny/config
+      - /home/nas/appdata/scrutiny/influxdb:/opt/scrutiny/influxdb
+    environment:
+      - TZ=America/New_York
+    devices:
+      - /dev/sda:/dev/sda
+    restart: unless-stopped

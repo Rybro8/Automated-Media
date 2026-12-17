@@ -21,7 +21,8 @@ sudo ./install.sh
 
 The installer:
 1. Asks which parts you want: media server, *arr apps, VPN + torrent client, dashboard,
-   update control, storage monitors, weekly report, Cloudflare Tunnel, power-loss alert.
+   Portainer, update control, storage monitors, Scrutiny, weekly report, Cloudflare Tunnel,
+   power-loss alert.
 2. Installs whatever is missing, and only what the parts you picked need:
    - **Base packages:** `curl`, `ca-certificates`, `gnupg`, `python3`, `openssl`, `iproute2`, `git`.
    - **Docker CE and the compose v2 plugin.** If Docker came from the distro package without
@@ -36,8 +37,8 @@ The installer:
    Discord bot token and your user ID, Cloudflare Tunnel token. Input is checked as you go.
 5. Starts the apps, then **reads the API keys Sonarr/Radarr/Lidarr/Prowlarr/Bazarr
    generate on first start**, and walks you through the ones that need a click
-   (Jellyfin, Seerr). You pick the qBittorrent username and password and the installer
-   writes them into qBittorrent's config (stored hashed, as qBittorrent does), then checks
+   (Jellyfin's key and Seerr's sign-in; Seerr's own key is read for you). You pick the
+   qBittorrent username and password and the installer writes them into qBittorrent's config (stored hashed, as qBittorrent does), then checks
    that you can log in with them. You don't need the temporary password from the logs.
 6. Writes every `.env` (mode `600`), starts the dashboard and automation, and installs
    the host units (apt approval, power-loss alert). Portainer's admin password is set
@@ -64,6 +65,7 @@ stacks/          one folder per compose project (lives in ~/stacks/<name> on the
   automation/    the homegrown Python services below + Discord update-bot
   cloudflared/   Cloudflare Tunnel
   portainer/     Portainer CE (Docker web UI, https :9443; admin password pre-set)
+  scrutiny/      Scrutiny S.M.A.R.T. disk health (:8081)
 services/        source for the automation containers (python:3-alpine, mounted read-only)
 config/          Homepage YAML, Diun config, Docker daemon.json
 host/            apt check/apply bot (systemd path+timer), power-status check, backup units
@@ -90,7 +92,7 @@ What the installer does, by hand:
    | `<ROUTER_IP>` | LAN gateway |
    | `jellyfin.example.com` | your public Jellyfin hostname (Cloudflare Tunnel) |
 6. Bring stacks up in order: `socket-proxy`, `pirate`, `arr`, `media`, `homepage`,
-   `automation`, `updates`, `cloudflared`, `portainer` (`docker compose up -d` in each).
+   `automation`, `updates`, `cloudflared`, `scrutiny`, `portainer` (`docker compose up -d` in each).
    Before starting `portainer`, put its admin password in `~/stacks/portainer/admin_password`
    (mode `600`). It's set on first start, so the open setup page never appears on the LAN.
 7. Host units: copy `host/bin/apt-*.sh` to `/usr/local/bin/` (root-owned, 755) and the
@@ -102,8 +104,11 @@ What the installer does, by hand:
    write for your own backup target.
 
 ## Design choices
-- **On-disk compose, not Portainer-stored stacks:** everything is in plain files,
-  so the box can be rebuilt from this repo.
+- **Portainer owns the running stacks, this repo can rebuild them:** the installer starts
+  Portainer first and creates every other stack through its API, so you can edit, stop and
+  redeploy them there. `~/stacks/<name>` keeps a copy of what was deployed. If you changed a
+  stack in Portainer, re-running the installer asks before replacing it. Without Portainer
+  the installer uses plain `docker compose`.
 - **Updates only on approval:** Watchtower has no schedule. The Discord update-bot
   asks first, waits for container updates to finish, and only then lets the
   apt check/apply units run. That way a docker-ce upgrade never restarts dockerd
@@ -126,8 +131,8 @@ What the installer does, by hand:
 Everything a running stack needs is here except the values that are unique to
 each install: passwords, API keys, tokens and webhooks. Those go in a `.env` file
 next to each `docker-compose.yml`. Compose reads it automatically and fills in the
-`${VARIABLE}` references in the compose file. Homepage is the exception: its
-`env_file: .env` passes the `HOMEPAGE_VAR_*` values straight to the container.
+`${VARIABLE}` references in the compose file. The installer hands the same values to
+Portainer, where they show under the stack's environment variables.
 Required variables use `${VAR:?…}`, so a missing one stops `docker compose up`
 with a clear message instead of starting half-configured.
 
@@ -149,8 +154,10 @@ docker compose up -d
 | `updates` | Watchtower HTTP API token (same value as in `automation`), Diun Discord webhook |
 | `cloudflared` | your Cloudflare Tunnel token |
 
-Most of these values come from the apps themselves on first start. Each *arr app,
-Jellyfin and Seerr has its API key under Settings → General. Discord webhooks and the
+Most of these values come from the apps themselves on first start. Each *arr app
+has its API key under Settings → General. Jellyfin's is made in Jellyfin: Dashboard → API Keys.
+Seerr shows two: Settings → General is Seerr's own (the one to use for `SEERR_KEY`), while the
+one under Settings → Jellyfin is Jellyfin's key, which Seerr fills in itself. Discord webhooks and the
 bot token come from your server and the Discord developer portal.
 
 The host-level power-loss alert works the same way. Put

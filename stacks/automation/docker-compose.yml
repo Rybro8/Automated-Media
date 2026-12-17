@@ -87,6 +87,7 @@ services:
       - "/home/nas/appdata/update-bot/botdata:/data"
       - "/home/nas/appdata/update-bot/data:/host-data"
       - "/home/nas/appdata/update-bot/update_bot.py:/app/update_bot.py:ro"
+      - "/home/nas/appdata/update-bot/portainer_stacks.py:/app/portainer_stacks.py:ro"
       - "/home/nas/stacks/pirate:/stacks/pirate:ro"
       - "/var/run/docker.sock:/var/run/docker.sock:ro"
     environment:
@@ -94,6 +95,11 @@ services:
       WATCHTOWER_URL: ${WATCHTOWER_URL}
       WATCHTOWER_TOKEN: ${WATCHTOWER_TOKEN}
       APPROVER_IDS: ${APPROVER_IDS:?set APPROVER_IDS in .env}
+      # Set when Portainer owns the stacks: the VPN stack is then updated through it.
+      # Without them the bot runs docker compose on /stacks/pirate.
+      PT_URL: ${PORTAINER_URL:-}
+      PT_TOKEN: ${PORTAINER_TOKEN:-}
+      PT_CERT: /data/portainer-cert.pem
 
 networks:
   socket-proxy-logs:

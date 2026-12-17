@@ -50,7 +50,7 @@ yesno() {
 declare -A V=()   # every collected value, keyed by .env variable name
 
 # ask KEY "prompt" [default]          visible input
-# ask_secret KEY "prompt" [regex] [nospace]   hidden input; keeps the current value on Enter
+# ask_secret KEY "prompt" [regex] [nospace|raw]   hidden input; keeps the current value on Enter
 ask() {
   local key=$1 prompt=$2 def=${V[$1]:-${3:-}} a
   if [[ -n "$RENDER_ONLY" ]]; then V[$key]=$def; return; fi
@@ -65,8 +65,9 @@ ask_secret() {
     a=${a:-$cur}
     # tokens are pasted, so stray spaces are stripped; a password is refused instead,
     # since silently dropping its spaces would make the real login differ from what you typed
-    if [[ -n $nospace && $a =~ [[:space:]] ]]; then warn "no spaces in this password, please"; continue; fi
-    a=${a//[[:space:]]/}
+    # ("raw" = an existing password, taken exactly as typed)
+    if [[ $nospace == nospace && $a =~ [[:space:]] ]]; then warn "no spaces in this password, please"; continue; fi
+    [[ $nospace == raw ]] || a=${a//[[:space:]]/}
     if [[ -z $a ]]; then warn "required. Paste it, or Ctrl+C to stop and come back later"; continue; fi
     if [[ -n $re && ! $a =~ $re ]]; then warn "that doesn't look right. Check the steps above and try again"; continue; fi
     V[$key]=$a; return
@@ -96,15 +97,19 @@ load_env() { # merge an existing .env into V (so re-runs keep values)
   [[ -f $1 ]] || return 0
   local k v
   while IFS='=' read -r k v; do
+    [[ $v == \'*\' && ${#v} -gt 1 ]] && v=${v:1:${#v}-2}
     [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [[ -n $v ]] && V[$k]=$v
   done < "$1"
   return 0
+}
+env_quote() { # single-quote values compose would otherwise change (it expands $ and cuts at #)
+  if [[ $1 =~ ^[A-Za-z0-9_./:@%+=,?\&-]*$ ]]; then printf '%s' "$1"; else printf "'%s'" "$1"; fi
 }
 write_env() { # write_env <stack> KEY...   -> $STACKS/<stack>/.env, mode 600
   local f="$STACKS/$1/.env"; shift
   ( umask 077
     { echo "# Written by install.sh $(date -I). Mode 600, never commit."
-      for k in "$@"; do printf '%s=%s\n' "$k" "${V[$k]:-}"; done; } > "$f.tmp" )
+      for k in "$@"; do printf '%s=%s\n' "$k" "$(env_quote "${V[$k]:-}")"; done; } > "$f.tmp" )
   chmod 600 "$f.tmp"; mv "$f.tmp" "$f"; own "$f"
 }
 own() { [[ -n "$RENDER_ONLY" ]] || chown -R "$PUID:$PGID" "$@"; }
@@ -113,6 +118,35 @@ compose_up() { # compose_up <stack> [service...]
   [[ -n "$RENDER_ONLY" ]] && { ok "(render-only) would start $1 ${*:2}"; return; }
   (cd "$STACKS/$1" && docker compose pull -q "${@:2}" && docker compose up -d "${@:2}") \
     && ok "started $1${2:+ (${*:2})}"
+}
+pt() { # Portainer API helper; session token and password go through the environment
+  PT_URL=https://127.0.0.1:9443 PT_CERT="$APPDATA/portainer/certs/cert.pem" PT_JWT="${PT_JWT:-}" \
+    python3 "$REPO/host/lib/portainer_stacks.py" "$@"
+}
+# deploy <stack>: through Portainer, so it has full control of the stack (edit, stop,
+# redeploy). A stack already started with plain docker compose is taken over in place.
+# Falls back to docker compose when Portainer isn't part of the install.
+deploy() {
+  local s=$1 f="$STACKS/$1/docker-compose.yml" last="$STACKS/$1/.deployed.yml" st
+  if [[ -n "$RENDER_ONLY" || -z ${PT_JWT:-} ]]; then compose_up "$s"; return; fi
+  st=$(pt state "$s" "$last") || die "couldn't ask Portainer about the $s stack"
+  if [[ $st == edited ]]; then
+    warn "the $s stack was changed in Portainer since the installer last deployed it"
+    if ! yesno "Replace it with the installer's version? (n = keep your Portainer version)" n; then
+      pt fetch "$s" > "$f.tmp" || die "couldn't read the $s stack from Portainer"
+      mv "$f.tmp" "$f"; own "$f"
+    fi
+  fi
+  (cd "$STACKS/$s" && docker compose pull -q) || warn "couldn't pull every image for $s; trying with what's here"
+  pt deploy "$s" "$f" "$STACKS/$s/.env" || die "Portainer couldn't deploy $s (message above). Fix it and re-run the installer"
+  cp "$f" "$last"; own "$last"
+  ok "started $s through Portainer"
+}
+foreign_container() { # true if a container with this name exists that isn't from our stack of the same name
+  local proj
+  [[ -z "$RENDER_ONLY" ]] && docker inspect "$1" >/dev/null 2>&1 || return 1
+  proj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null || true)
+  [[ $proj != "$1" ]]
 }
 wait_file() { # wait_file <path> <seconds>
   local i; for ((i=0; i<$2; i+=3)); do [[ -s $1 ]] && return 0; sleep 3; done; return 1
@@ -147,9 +181,10 @@ yesno "Media server: Jellyfin + Seerr (requests)?" y && P_MEDIA=1 || P_MEDIA=
 yesno "Media management: Sonarr, Radarr, Lidarr, Bazarr, Prowlarr, FlareSolverr?" y && P_ARR=1 || P_ARR=
 yesno "Torrenting through a VPN: Gluetun (WireGuard) + qBittorrent?" y && P_VPN=1 || P_VPN=
 yesno "Homepage dashboard?" y && P_HOME=1 || P_HOME=
-yesno "Portainer (web UI to manage containers)?" y && P_PORT=1 || P_PORT=
+yesno "Portainer (web UI that deploys and manages all of these stacks)?" y && P_PORT=1 || P_PORT=
 yesno "Update control: Watchtower + Diun + Discord approval bot + apt approval units?" y && P_UPD=1 || P_UPD=
 yesno "Storage/RAID monitors: mdstat-api + storage-watcher (Discord alerts)?" y && P_MON=1 || P_MON=
+yesno "Scrutiny (disk health / S.M.A.R.T. dashboard)?" y && P_SCRUT=1 || P_SCRUT=
 P_WEEKLY=; if [[ $P_MEDIA ]] && yesno "Weekly Discord report (storage, updates, Seerr requests)?" y; then P_WEEKLY=1; fi
 P_QBTX=; if [[ $P_VPN ]] && yesno "qBittorrent helpers: seeding alerts + dashboard stats?" y; then P_QBTX=1; fi
 yesno "Cloudflare Tunnel (public access to Jellyfin without opening ports)?" n && P_CF=1 || P_CF=
@@ -311,6 +346,24 @@ render_stack socket-proxy
 [[ $P_UPD ]]   && { render_stack updates; mkdir -p "$APPDATA/diun/data"; render "$REPO/config/diun/diun.yml" "$APPDATA/diun/diun.yml"; }
 [[ $P_CF ]]    && render_stack cloudflared
 [[ $P_PORT ]]  && { render_stack portainer; mkdir -p "$APPDATA/portainer"; }
+if [[ $P_SCRUT ]] && foreign_container scrutiny; then
+  warn "a 'scrutiny' container already exists that this installer didn't create; leaving it alone"
+  P_SCRUT=
+fi
+if [[ $P_SCRUT && -z "$RENDER_ONLY" ]]; then
+  # real disks only: no loop/zram/optical/virtio/removable devices
+  DISKS=$(lsblk -dnro NAME,TYPE,RM | awk '$2=="disk" && $3==0 && $1 ~ /^(sd[a-z]+|nvme[0-9]+n1)$/ {sub(/n1$/, "", $1); print "/dev/" $1}')
+  if [[ -z $DISKS ]]; then warn "no SATA/SAS/NVMe disks found: skipping Scrutiny"; P_SCRUT=; fi
+fi
+if [[ $P_SCRUT ]]; then
+  render_stack scrutiny; mkdir -p "$APPDATA"/scrutiny/{config,influxdb}
+  if [[ -z "$RENDER_ONLY" ]]; then
+    f="$STACKS/scrutiny/docker-compose.yml"
+    awk -v disks="$DISKS" '/^      - \/dev\/sda:/ {n=split(disks, d, "\n"); for (i=1; i<=n; i++) print "      - " d[i] ":" d[i]; next} {print}' "$f" > "$f.tmp"
+    [[ $DISKS == *nvme* ]] && sed -i 's/^      - SYS_RAWIO$/&\n      - SYS_ADMIN/' "$f.tmp"
+    mv "$f.tmp" "$f"; ok "Scrutiny will watch: ${DISKS//$'\n'/ }"
+  fi
+fi
 AUTO=()
 [[ $P_MON ]]    && { [[ $MDSTAT_SKIP ]] || AUTO+=(mdstat-api); AUTO+=(storage-watcher); }
 [[ $P_WEEKLY ]] && AUTO+=(weekly-report)
@@ -318,9 +371,21 @@ AUTO=()
 [[ $P_UPD ]]    && AUTO+=(update-bot)
 if ((${#AUTO[@]})); then
   render_stack automation
+  # Portainer deploys whole files, so leave out services that weren't picked
+  # (but keep any that are already on this machine from an earlier run).
+  f="$STACKS/automation/docker-compose.yml"; keep=" ${AUTO[*]} "
+  if [[ -z "$RENDER_ONLY" ]]; then
+    for s in mdstat-api storage-watcher weekly-report qbt-seed-watcher qbt-stats-api update-bot; do
+      docker inspect "$s" >/dev/null 2>&1 && keep+="$s "
+    done
+  fi
+  awk -v keep="$keep" '/^services:/ {s=1; print; next} /^[^ #]/ {s=0; skip=0}
+    s && /^  [a-z0-9-]+:$/ {n=$1; sub(/:$/, "", n); skip = !index(keep, " " n " ")} !skip' "$f" > "$f.tmp"
+  mv "$f.tmp" "$f"
   for s in "${AUTO[@]}"; do
     mkdir -p "$APPDATA/$s"; cp "$REPO"/services/"$s"/*.py "$APPDATA/$s/"
   done
+  [[ $keep == *" update-bot "* ]] && { mkdir -p "$APPDATA/update-bot"; cp "$REPO/host/lib/portainer_stacks.py" "$APPDATA/update-bot/"; }
   mkdir -p "$APPDATA"/{qbt-seed-watcher,storage-watcher,weekly-report}/data "$APPDATA"/update-bot/{botdata,data}
 fi
 if [[ -z "$RENDER_ONLY" ]]; then
@@ -412,26 +477,24 @@ write_secret_file() {
 # real password for a random placeholder (compose still needs the file to exist).
 PORTAINER_PW_FILE="$STACKS/portainer/admin_password"
 PORTAINER_DB="$APPDATA/portainer/portainer.db"
-if [[ $P_PORT && -z "$RENDER_ONLY" ]] && docker inspect portainer >/dev/null 2>&1; then
-  proj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' portainer 2>/dev/null || true)
-  [[ $proj == "<no value>" ]] && proj=
-  if [[ $proj != portainer ]]; then
-    how=${proj:+compose project \'$proj\'}; how=${how:-docker run or Portainer itself}
-    warn "a 'portainer' container already exists (from $how); leaving it alone and skipping Portainer"
-    say "  To move it to this repo's stack: find its data (docker inspect portainer → Mounts), copy it to"
-    say "  $APPDATA/portainer, run 'docker rm -f portainer', then re-run the installer."
-    P_PORT=
-  fi
+if [[ $P_PORT ]] && foreign_container portainer; then
+  warn "a 'portainer' container already exists that this installer didn't create; leaving it alone"
+  say "  The stacks will be started with plain docker compose. To use this repo's Portainer instead: find the"
+  say "  old one's data (docker inspect portainer → Mounts), copy it to $APPDATA/portainer,"
+  say "  run 'docker rm -f portainer', then re-run the installer."
+  P_PORT=
 fi
 if [[ $P_PORT ]]; then
   if [[ -e $PORTAINER_DB ]]; then
     write_secret_file "$PORTAINER_PW_FILE" "$(openssl rand -hex 24)"
-    ok "Portainer is already set up: your existing admin password stays (change it in Portainer: top right → My account)"
+    say "  Portainer is already set up. Enter its admin login so the installer can deploy your stacks through it."
+    ask PT_USER "Portainer username" admin
+    ask_secret PORTAINER_ADMIN_PASSWORD "Portainer password (used now, not saved)" '' raw
   else
     say "  Choose the password for Portainer's 'admin' user (12+ characters, no spaces)."
     ask_secret PORTAINER_ADMIN_PASSWORD "Portainer admin password" '^.{12,}$' nospace
     write_secret_file "$PORTAINER_PW_FILE" "${V[PORTAINER_ADMIN_PASSWORD]}"
-    unset 'V[PORTAINER_ADMIN_PASSWORD]'
+    V[PT_USER]=admin
   fi
 fi
 
@@ -442,12 +505,53 @@ fi
 
 # ---------------------------------------------------------------- 6. start the apps
 step "6/8  Starting the apps"
-compose_up socket-proxy
-[[ $P_VPN ]]   && compose_up pirate
-[[ $P_ARR ]]   && compose_up arr
-[[ $P_MEDIA ]] && compose_up media
-[[ $P_UPD ]]   && compose_up updates
-[[ $P_CF ]]    && compose_up cloudflared
+PT_JWT=
+if [[ $P_PORT ]]; then
+  compose_up portainer   # first and with plain compose: it deploys everything after it
+  if [[ -z "$RENDER_ONLY" ]]; then
+    # 204 = an admin exists. From then on Portainer never reads the file again,
+    # so don't leave the real password lying on disk (or in backups of ~/stacks).
+    for ((i=0; i<40; i++)); do
+      [[ $(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:9443/api/users/admin/check || true) == 204 ]] && break
+      sleep 3
+    done
+    if ((i < 40)); then
+      write_secret_file "$PORTAINER_PW_FILE" "$(openssl rand -hex 24)"
+    else
+      warn "couldn't confirm Portainer's admin yet; $PORTAINER_PW_FILE still holds the password (re-run the installer later to clear it)"
+    fi
+    for try in 1 2 3; do
+      PT_JWT=$(PT_USER=${V[PT_USER]} PT_PASS=${V[PORTAINER_ADMIN_PASSWORD]} pt login) && break
+      PT_JWT=
+      ((try < 3)) || break
+      warn "Portainer didn't accept that login. Try again"
+      unset 'V[PORTAINER_ADMIN_PASSWORD]'
+      ask PT_USER "Portainer username" admin
+      ask_secret PORTAINER_ADMIN_PASSWORD "Portainer password" '' raw
+    done
+    if [[ -n $PT_JWT ]]; then ok "logged in to Portainer; it will deploy the stacks"
+    else yesno "Couldn't log in to Portainer. Start the stacks with plain docker compose instead (Portainer shows those as Limited)?" n \
+           || die "stopped. Re-run the installer once you have the Portainer login"; fi
+  fi
+fi
+deploy socket-proxy
+[[ $P_VPN ]]   && deploy pirate
+[[ $P_ARR ]]   && deploy arr
+[[ $P_MEDIA ]] && deploy media
+[[ $P_UPD ]]   && deploy updates
+[[ $P_CF ]]    && deploy cloudflared
+if [[ $P_SCRUT ]]; then
+  deploy scrutiny
+  # first scan now; otherwise the page stays empty until midnight
+  if [[ -z "$RENDER_ONLY" ]]; then
+    for ((i=0; i<20; i++)); do curl -fs -o /dev/null "http://127.0.0.1:8081/api/health" && break; sleep 3; done
+    if ! docker exec scrutiny /opt/scrutiny/bin/scrutiny-collector-metrics run >/dev/null 2>&1; then
+      warn "first disk scan didn't finish; Scrutiny tries again at midnight (docker logs scrutiny)"
+    elif curl -s http://127.0.0.1:8081/api/summary | grep -q '"summary":{}'; then
+      warn "no disk reported S.M.A.R.T. data, so Scrutiny's page is empty (normal in a VM: virtual disks have none)"
+    else ok "first disk scan done"; fi
+  fi
+fi
 
 # ---------------------------------------------------------------- 7. keys the apps generate
 step "7/8  API keys from the apps"
@@ -596,7 +700,7 @@ qbt_temp_pass() { # temporary password from the *current* container start only, 
 if [[ $P_VPN ]]; then
   say "  Choose qBittorrent's web login. The installer sets it for you (no temporary password)."
   ask_req QBT_USER "qBittorrent username" '^[A-Za-z0-9._@-]+$' admin admin
-  ask_secret QBT_PASS "qBittorrent password (6+ characters, no spaces)" '^.{6,}$' nospace
+  ask_secret QBT_PASS "qBittorrent password (6+ characters, no spaces or ')" "^[^']{6,}\$" nospace
   rc=0
   if [[ -n "$RENDER_ONLY" ]]; then
     ok "(render-only) would write the qBittorrent login into qBittorrent.conf"
@@ -628,15 +732,26 @@ if [[ $P_VPN ]]; then
 fi
 
 if [[ $P_MEDIA ]]; then
-  guide "Jellyfin API key" \
+  guide "Jellyfin API key (copied from Jellyfin itself, not from Seerr)" \
     "Open http://$LAN_IP:8096 and finish the setup wizard (admin user; add libraries /data/media/movies, /data/media/tv, /data/media/music)" \
-    "Dashboard (☰ → Dashboard) → API Keys → + → name it 'homepage' → copy the key"
-  ask_secret HOMEPAGE_VAR_JELLYFIN_KEY "Jellyfin API key" '^[a-f0-9]{32}$'
-  guide "Seerr API key" \
-    "Open http://$LAN_IP:5055 → sign in with Jellyfin (server http://$LAN_IP:8096)" \
-    "Finish setup (connect Sonarr/Radarr if you installed them, using their keys)" \
-    "Settings → General → API Key → copy"
-  ask_secret SEERR_KEY "Seerr API key" '^[A-Za-z0-9=+/]{20,}$'
+    "In Jellyfin: ☰ → Dashboard → API Keys → + → name it 'homepage' → copy the key" \
+    "Paste it below. The dashboard uses it to show what's playing"
+  ask_secret HOMEPAGE_VAR_JELLYFIN_KEY "Jellyfin API key (from port 8096)" '^[a-f0-9]{32}$'
+  # Seerr writes its own key to settings.json on first start
+  seerr_key() {
+    local f="$APPDATA/seerr/settings.json"
+    if [[ -n "$RENDER_ONLY" ]]; then echo RENDERED_seerr; return; fi
+    wait_file "$f" 120 || return 0
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["main"]["apiKey"])' "$f" 2>/dev/null || true
+  }
+  k=$(seerr_key)
+  if [[ -n $k ]]; then V[SEERR_KEY]=$k; ok "seerr key found"; fi
+  guide "Seerr setup (no key to copy unless asked below)" \
+    "Open http://$LAN_IP:5055 → sign in with your Jellyfin username and password (server http://$LAN_IP:8096)" \
+    "Finish the setup (connect Sonarr/Radarr if you installed them, using their keys)" \
+    "Seerr's settings show two API keys. Settings → Jellyfin is Jellyfin's key, which Seerr fills in itself: leave it alone. Settings → General is Seerr's own key, the one the dashboard and weekly report use"
+  if [[ -n $k ]]; then pause
+  else ask_secret SEERR_KEY "Seerr's own API key (Seerr → Settings → General)" '^[A-Za-z0-9=+/]{20,}$'; fi
   V[HOMEPAGE_VAR_SEERR_KEY]=${V[SEERR_KEY]}
   V[SEERR_URL]=${V[SEERR_URL]:-http://${LAN_IP}:5055}
 fi
@@ -649,16 +764,24 @@ if [[ $P_HOME ]]; then
   own "$APPDATA/homemanager"
   write_env homepage HOMEPAGE_VAR_JELLYFIN_KEY HOMEPAGE_VAR_SEERR_KEY HOMEPAGE_VAR_SONARR_KEY HOMEPAGE_VAR_RADARR_KEY \
     HOMEPAGE_VAR_LIDARR_KEY HOMEPAGE_VAR_BAZARR_KEY HOMEPAGE_VAR_PROWLARR_KEY HOMEPAGE_VAR_QBITTORRENT_PASSWORD
-  compose_up homepage
+  deploy homepage
 fi
 
 if ((${#AUTO[@]})); then
-  # compose checks ${VAR:?} for the whole file, even for services you didn't pick
+  if [[ $P_UPD && -n $PT_JWT ]]; then
+    # the bot updates the VPN stack through Portainer, so it needs its own access token
+    if [[ -z ${V[PORTAINER_TOKEN]:-} ]] || ! (PT_JWT='' PT_TOKEN=${V[PORTAINER_TOKEN]} pt check 2>/dev/null); then
+      V[PORTAINER_TOKEN]=$(PT_PASS=${V[PORTAINER_ADMIN_PASSWORD]} pt token update-bot)
+    fi
+    V[PORTAINER_URL]=https://${DOCKER_GW}:9443
+    cp "$APPDATA/portainer/certs/cert.pem" "$APPDATA/update-bot/botdata/portainer-cert.pem"; own "$APPDATA/update-bot/botdata/portainer-cert.pem"
+  fi
   V[APPROVER_IDS]=${V[APPROVER_IDS]:-unused}
   write_env automation QBT_URL QBT_USER QBT_PASS SEED_WATCHER_DISCORD_WEBHOOK STORAGE_WATCHER_DISCORD_WEBHOOK \
-    WEEKLY_REPORT_DISCORD_WEBHOOK SEERR_URL SEERR_KEY UPDATE_BOT_TOKEN WATCHTOWER_URL WATCHTOWER_TOKEN APPROVER_IDS
+    WEEKLY_REPORT_DISCORD_WEBHOOK SEERR_URL SEERR_KEY UPDATE_BOT_TOKEN WATCHTOWER_URL WATCHTOWER_TOKEN APPROVER_IDS \
+    PORTAINER_URL PORTAINER_TOKEN
   [[ $P_UPD && ! -d $STACKS/pirate ]] && mkdir -p "$STACKS/pirate"   # bot mounts it read-only
-  compose_up automation "${AUTO[@]}"
+  deploy automation
 fi
 
 install_unit() { # install_unit <file> -> /etc/systemd/system, templated
@@ -694,26 +817,13 @@ if [[ $P_PWR ]]; then
   ok "power-loss alert installed (webhook in /etc/power-status.env, root-only)"
 fi
 
+unset 'V[PORTAINER_ADMIN_PASSWORD]'
 if [[ $P_PORT ]]; then
-  compose_up portainer
-  if [[ -z "$RENDER_ONLY" ]]; then
-    # 204 = an admin exists. From then on Portainer never reads the file again,
-    # so don't leave the real password lying on disk (or in backups of ~/stacks).
-    for ((i=0; i<20; i++)); do
-      [[ $(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:9443/api/users/admin/check || true) == 204 ]] && break
-      sleep 3
-    done
-    if ((i < 20)); then
-      write_secret_file "$PORTAINER_PW_FILE" "$(openssl rand -hex 24)"
-      ok "Portainer admin ready; the plain-text password was replaced in $PORTAINER_PW_FILE"
-    else
-      warn "couldn't confirm Portainer's admin yet; $PORTAINER_PW_FILE still holds the password (re-run the installer later to clear it)"
-    fi
-  fi
-  guide "Portainer first login" \
+  guide "Portainer (manage your stacks)" \
     "Open https://$LAN_IP:9443 and accept the self-signed certificate warning" \
-    "Log in as 'admin' with your Portainer password → 'Get Started' (the local Docker environment)" \
-    "Your stacks show as 'Limited' (created outside Portainer). That's expected: edit ~/stacks/<name>/docker-compose.yml, not Portainer's editor"
+    "Log in as '${V[PT_USER]}' → local → Stacks" \
+    "To change a stack, open it → Editor → Update the stack. Re-running the installer asks before replacing your edits" \
+    "Only the 'portainer' stack itself shows as 'Limited': Portainer can't manage its own container"
 fi
 
 # ---------------------------------------------------------------- done
@@ -723,6 +833,7 @@ step "Done"
 [[ $P_MEDIA ]] && { url Jellyfin 8096; url Seerr 5055; }
 [[ $P_ARR ]]   && { url Sonarr 8989; url Radarr 7878; url Lidarr 8686; url Bazarr 6767; url Prowlarr 9696; }
 [[ $P_VPN ]]   && url qBittorrent 8080
+[[ $P_SCRUT ]] && url Scrutiny 8081
 [[ $P_PORT ]]  && url Portainer 9443 https
 say ""; say "  Next steps:"
 if [[ $P_ARR ]]; then

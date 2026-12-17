@@ -1,4 +1,5 @@
 # Homepage dashboard. Widget API keys live in .env as HOMEPAGE_VAR_* and are
+# passed through below (not env_file: Portainer keeps the values itself), and are
 # referenced from services.yaml as "{{HOMEPAGE_VAR_...}}".
 services:
   homepage:
@@ -6,9 +7,16 @@ services:
     container_name: homepage
     ports:
       - "3000:3000"
-    env_file: .env
     environment:
       - HOMEPAGE_ALLOWED_HOSTS=<NAS_LAN_IP>:3000,<NAS_TAILSCALE_IP>:3000
+      - HOMEPAGE_VAR_JELLYFIN_KEY=${HOMEPAGE_VAR_JELLYFIN_KEY:-}
+      - HOMEPAGE_VAR_SEERR_KEY=${HOMEPAGE_VAR_SEERR_KEY:-}
+      - HOMEPAGE_VAR_SONARR_KEY=${HOMEPAGE_VAR_SONARR_KEY:-}
+      - HOMEPAGE_VAR_RADARR_KEY=${HOMEPAGE_VAR_RADARR_KEY:-}
+      - HOMEPAGE_VAR_LIDARR_KEY=${HOMEPAGE_VAR_LIDARR_KEY:-}
+      - HOMEPAGE_VAR_BAZARR_KEY=${HOMEPAGE_VAR_BAZARR_KEY:-}
+      - HOMEPAGE_VAR_PROWLARR_KEY=${HOMEPAGE_VAR_PROWLARR_KEY:-}
+      - HOMEPAGE_VAR_QBITTORRENT_PASSWORD=${HOMEPAGE_VAR_QBITTORRENT_PASSWORD:-}
     volumes:
       - /home/nas/appdata/homemanager:/app/config
       - /home/nas/appdata/homemanager-images:/app/public/images:ro
