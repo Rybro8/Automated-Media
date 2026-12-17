@@ -106,7 +106,11 @@ env_quote() { # single-quote values compose would otherwise change (it expands $
   if [[ $1 =~ ^[A-Za-z0-9_./:@%+=,?\&-]*$ ]]; then printf '%s' "$1"; else printf "'%s'" "$1"; fi
 }
 write_env() { # write_env <stack> KEY...   -> $STACKS/<stack>/.env, mode 600
-  local f="$STACKS/$1/.env"; shift
+  local f="$STACKS/$1/.env" k; shift
+  # some values are read from files the apps can write: a line break would add extra settings
+  for k in "$@"; do
+    [[ ${V[$k]:-} != *[$'\n\r'\']* ]] || die "$k contains a line break or a ' character; not writing it to $f"
+  done
   ( umask 077
     { echo "# Written by install.sh $(date -I). Mode 600, never commit."
       for k in "$@"; do printf '%s=%s\n' "$k" "$(env_quote "${V[$k]:-}")"; done; } > "$f.tmp" )
@@ -333,7 +337,32 @@ render() { # render <src> <dst>
       -e "s#https://github.com/<your-username>#https://github.com/${GH_USER:-}#g" \
       "$1" > "$2"
 }
-render_stack() { render "$REPO/stacks/$1/docker-compose.yml" "$STACKS/$1/docker-compose.yml"; load_env "$STACKS/$1/.env"; return 0; }
+# backup <file>: keep a dated copy of a file about to be replaced (once per version of it)
+backup() {
+  local b
+  [[ -f $1 ]] || return 0
+  for b in "$1".bak-*; do [[ -f $b ]] && cmp -s "$1" "$b" && return 0; done
+  b="$1.bak-$(date +%Y%m%d-%H%M%S)"; cp -p "$1" "$b"; say "  kept a copy of your previous version: $b"
+}
+render_stack() {
+  local f="$STACKS/$1/docker-compose.yml"
+  render "$REPO/stacks/$1/docker-compose.yml" "$f.tmp"
+  # changed by hand (or not ours) since the last deploy: don't lose it
+  cmp -s "$f" "$STACKS/$1/.deployed.yml" || cmp -s "$f" "$f.tmp" || backup "$f"
+  mv "$f.tmp" "$f"; load_env "$STACKS/$1/.env"; return 0
+}
+# put_config <new> <dst> <record>: install a config file you may have customised. It's only
+# replaced while it's still exactly what the installer last wrote (<record>); otherwise yours
+# stays and the installer's version goes next to it as <dst>.new.
+put_config() {
+  mkdir -p "$(dirname "$2")" "$(dirname "$3")"
+  if [[ ! -e $2 ]] || cmp -s "$1" "$2" || cmp -s "$2" "$3"; then
+    cp "$1" "$2"; cp "$1" "$3"; rm -f "$2.new"
+  else
+    cp "$1" "$2.new"; say "  kept your own $2 (installer's version: $(basename "$2").new)"
+  fi
+  rm -f "$1"
+}
 
 mkdir -p "$STACKS" "$APPDATA"
 render_stack socket-proxy
@@ -343,7 +372,8 @@ render_stack socket-proxy
 [[ $P_ARR ]]   && { render_stack arr; mkdir -p "$APPDATA"/{prowlarr,sonarr,radarr,lidarr,bazarr}; }
 [[ $P_VPN ]]   && { render_stack pirate; mkdir -p "$APPDATA"/{gluetun,qbittorrent}; }
 [[ $P_HOME ]]  && { render_stack homepage; mkdir -p "$APPDATA/homemanager-images"; }
-[[ $P_UPD ]]   && { render_stack updates; mkdir -p "$APPDATA/diun/data"; render "$REPO/config/diun/diun.yml" "$APPDATA/diun/diun.yml"; }
+[[ $P_UPD ]]   && { render_stack updates; mkdir -p "$APPDATA/diun/data"; render "$REPO/config/diun/diun.yml" "$STACKS/updates/.diun.tmp"
+  put_config "$STACKS/updates/.diun.tmp" "$APPDATA/diun/diun.yml" "$STACKS/updates/.installed/diun.yml"; }
 [[ $P_CF ]]    && render_stack cloudflared
 [[ $P_PORT ]]  && { render_stack portainer; mkdir -p "$APPDATA/portainer"; }
 if [[ $P_SCRUT ]] && foreign_container scrutiny; then
@@ -383,7 +413,11 @@ if ((${#AUTO[@]})); then
     s && /^  [a-z0-9-]+:$/ {n=$1; sub(/:$/, "", n); skip = !index(keep, " " n " ")} !skip' "$f" > "$f.tmp"
   mv "$f.tmp" "$f"
   for s in "${AUTO[@]}"; do
-    mkdir -p "$APPDATA/$s"; cp "$REPO"/services/"$s"/*.py "$APPDATA/$s/"
+    mkdir -p "$APPDATA/$s"
+    for p in "$REPO"/services/"$s"/*.py; do
+      cmp -s "$p" "$APPDATA/$s/$(basename "$p")" || backup "$APPDATA/$s/$(basename "$p")"
+      cp "$p" "$APPDATA/$s/"
+    done
   done
   [[ $keep == *" update-bot "* ]] && { mkdir -p "$APPDATA/update-bot"; cp "$REPO/host/lib/portainer_stacks.py" "$APPDATA/update-bot/"; }
   mkdir -p "$APPDATA"/{qbt-seed-watcher,storage-watcher,weekly-report}/data "$APPDATA"/update-bot/{botdata,data}
@@ -739,10 +773,12 @@ if [[ $P_MEDIA ]]; then
   ask_secret HOMEPAGE_VAR_JELLYFIN_KEY "Jellyfin API key (from port 8096)" '^[a-f0-9]{32}$'
   # Seerr writes its own key to settings.json on first start
   seerr_key() {
-    local f="$APPDATA/seerr/settings.json"
+    local f="$APPDATA/seerr/settings.json" key
     if [[ -n "$RENDER_ONLY" ]]; then echo RENDERED_seerr; return; fi
     wait_file "$f" 120 || return 0
-    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["main"]["apiKey"])' "$f" 2>/dev/null || true
+    key=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["main"]["apiKey"])' "$f" 2>/dev/null) || return 0
+    [[ $key =~ ^[A-Za-z0-9=+/]{20,}$ ]] && printf '%s\n' "$key"
+    return 0
   }
   k=$(seerr_key)
   if [[ -n $k ]]; then V[SEERR_KEY]=$k; ok "seerr key found"; fi
@@ -759,8 +795,12 @@ fi
 # ---------------------------------------------------------------- 8. dashboard, automation, host units
 step "8/8  Dashboard, automation and host services"
 if [[ $P_HOME ]]; then
-  for f in "$REPO"/config/homepage/*; do render "$f" "$APPDATA/homemanager/$(basename "$f")"; done
-  sed -i "s#^\(          username:\) admin\$#\1 ${V[QBT_USER]:-admin}#" "$APPDATA/homemanager/services.yaml"
+  for f in "$REPO"/config/homepage/*; do
+    n=$(basename "$f"); t="$STACKS/homepage/.$n.tmp"; render "$f" "$t"
+    [[ $n != services.yaml ]] || sed -i "s#^\(          username:\) admin\$#\1 ${V[QBT_USER]:-admin}#" "$t"
+    put_config "$t" "$APPDATA/homemanager/$n" "$STACKS/homepage/.installed/$n"
+  done
+  own "$STACKS/homepage/.installed"
   own "$APPDATA/homemanager"
   write_env homepage HOMEPAGE_VAR_JELLYFIN_KEY HOMEPAGE_VAR_SEERR_KEY HOMEPAGE_VAR_SONARR_KEY HOMEPAGE_VAR_RADARR_KEY \
     HOMEPAGE_VAR_LIDARR_KEY HOMEPAGE_VAR_BAZARR_KEY HOMEPAGE_VAR_PROWLARR_KEY HOMEPAGE_VAR_QBITTORRENT_PASSWORD

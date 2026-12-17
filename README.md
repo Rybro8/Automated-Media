@@ -46,7 +46,10 @@ The installer:
    could take over (it controls the Docker socket).
 
 Re-run it any time to add parts or change a key. Existing values are kept unless you
-type a new one. `./install.sh --render-only /tmp/out` writes the templated files
+type a new one. App settings (Sonarr, Radarr, Prowlarr, Jellyfin…) stay in your app config
+folder. Homepage and Diun files you've changed are kept, with the installer's version saved
+next to them as `.new`. Compose files and helper scripts you changed are replaced, with a
+dated `.bak-` copy next to them. `./install.sh --render-only /tmp/out` writes the templated files
 without touching Docker or the system, so you can check what it would do first.
 
 The installer doesn't partition disks. On a real NAS, create and mount your
@@ -120,6 +123,11 @@ What the installer does, by hand:
 - **Internal APIs stay off the LAN:** the RAID-status and torrent-stats APIs (8010, 8011)
   and Watchtower's update API (8012) listen only on the Docker bridge (`172.17.0.1`).
   The dashboard and bot can reach them; other machines on your network can't.
+- **Scrutiny has no login:** anyone on the same network as the NAS can open port 8081 and
+  see disk models, serial numbers and health. That's accepted here for a trusted home
+  network. Keep guests and untrusted devices on a guest network that can't reach the NAS,
+  and don't forward the port or add it to the Cloudflare Tunnel. The container also has
+  direct access to the disks.
 - **Root never writes through links in user-owned folders:** `apt-check.sh` and
   `apt-apply.sh` run as root but report into the bot's folder. They create files with
   `O_NOFOLLOW`/`O_EXCL` through a directory handle, so a planted symlink can't redirect
