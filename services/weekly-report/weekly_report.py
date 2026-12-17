@@ -1,7 +1,6 @@
 import json
 import os
 import shutil
-import subprocess
 import time
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -9,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 DISCORD_WEBHOOK = os.environ["DISCORD_WEBHOOK"]
 SEERR_URL = os.environ["SEERR_URL"]
 SEERR_KEY = os.environ["SEERR_KEY"]
+DIUN_LOGS = os.environ.get("DIUN_LOGS", "http://socket-proxy-logs:2375/containers/diun/logs")
 
 DATA_DIR = "/data"
 HISTORY_FILE = f"{DATA_DIR}/storage_history.jsonl"
@@ -24,15 +24,10 @@ def http_get_json(url, headers=None):
         return json.loads(resp.read())
 
 
-def docker_container_logs(container, since_unix):
-    """Fetch logs for a container via the real docker CLI (installed at container startup)."""
-    result = subprocess.run(
-        ["docker", "logs", "--since", str(since_unix), container],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    return result.stdout + result.stderr
+def diun_log(since_unix):
+    """Diun's log through the docker filter (~/stacks/socket-proxy), which allows nothing else."""
+    with urllib.request.urlopen(f"{DIUN_LOGS}?since={since_unix}", timeout=30) as r:
+        return r.read().decode(errors="replace")
 
 
 def notify_discord(embed):
@@ -43,9 +38,11 @@ def notify_discord(embed):
         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
     )
     try:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=10).close()
+        return True
     except Exception as e:
-        print(f"discord notify failed: {e}", flush=True)
+        print(f"discord notify failed: {type(e).__name__}", flush=True)
+        return False
 
 
 def load_state():
@@ -59,8 +56,9 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
+    with open(STATE_FILE + ".tmp", "w") as f:
         json.dump(state, f)
+    os.replace(STATE_FILE + ".tmp", STATE_FILE)
 
 
 def take_snapshot():
@@ -80,7 +78,12 @@ def get_storage_delta():
     if not os.path.exists(HISTORY_FILE):
         return None
     with open(HISTORY_FILE) as f:
-        lines = [json.loads(l) for l in f if l.strip()]
+        lines = []
+        for line in f:
+            try:
+                lines.append(json.loads(line))
+            except ValueError:
+                pass   # a line cut off by a crash must not break every later report
     if not lines:
         return None
     now = lines[-1]
@@ -105,7 +108,7 @@ def get_seerr_requests():
         )
     except Exception as e:
         print(f"seerr fetch failed: {e}", flush=True)
-        return {}
+        return None
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=7)
     counts = {}
@@ -127,8 +130,7 @@ def get_seerr_requests():
 def get_update_count():
     since_unix = int((datetime.now(timezone.utc) - timedelta(days=7)).timestamp())
     try:
-        logs = docker_container_logs("diun", since_unix)
-        return logs.count("Image update found")
+        return diun_log(since_unix).count("Image update found")
     except Exception as e:
         print(f"diun log fetch failed: {e}", flush=True)
         return None
@@ -140,7 +142,10 @@ def run_weekly_report():
     storage = get_storage_delta()
     update_count = get_update_count()
 
-    req_lines = "\n".join(f"**{k.title()}**: {v}" for k, v in requests.items()) or "No requests this week"
+    if requests is None:
+        req_lines = "Seerr didn't answer"
+    else:
+        req_lines = "\n".join(f"**{k.title()}**: {v}" for k, v in requests.items()) or "No requests this week"
 
     fields = [{"name": "Media Requests (7d)", "value": req_lines, "inline": False}]
 
@@ -167,7 +172,7 @@ def run_weekly_report():
         "fields": fields,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    notify_discord(embed)
+    return notify_discord(embed)
 
 
 def main():
@@ -185,11 +190,11 @@ def main():
 
         if now - state.get("last_report", 0) >= 7 * 86400:
             try:
-                run_weekly_report()
+                if run_weekly_report():   # not sent = try again next hour
+                    state["last_report"] = now
+                    save_state(state)
             except Exception as e:
                 print(f"report error: {e}", flush=True)
-            state["last_report"] = now
-            save_state(state)
 
         time.sleep(CHECK_INTERVAL)
 

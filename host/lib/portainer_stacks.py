@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Deploy compose stacks through Portainer's API, so Portainer owns them (full control).
 
-Used by install.sh. Secrets come from the environment or files, never from the
+Used by install.sh and, installed in /usr/local/lib/nas-stack, by apt-apply.sh. Secrets come from the environment or files, never from the
 command line (other users can read that). PT_CERT is Portainer's certs/cert.pem.
 
   login                          PT_USER + PT_PASS -> prints a session token
   token <description>            PT_JWT + PT_PASS  -> prints a new access token
-  state <stack> <deployed-file>  prints: absent | same | edited
+  revoke <description>           deletes this user's access tokens with that name, prints how many
+  state <stack> <file>...        prints: absent | same (as one of the files) | edited
   fetch <stack>                  prints the compose file Portainer has
   deploy <stack> <compose> <env> creates or updates the stack, waits for the result
   redeploy <stack>               pulls new images and redeploys the stack as it is
@@ -83,8 +84,10 @@ def content(stack):
 def read_env(path):
     out = []
     if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            for line in f.read().splitlines():
+        # split on \n only: splitlines() also breaks on characters that can be part of a value
+        with open(path, encoding="utf-8", newline="\n") as f:
+            for line in f.read().split("\n"):
+                line = line.rstrip("\r")
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
                     out.append({"name": k, "value": v})
@@ -122,7 +125,10 @@ def deploy(name, compose, envfile):
                    {"name": name, "stackFileContent": text, "env": env})
         wait(new["Id"])
         return
-    ours = {e["name"] for e in env}   # keep variables that were added in Portainer
+    # keep variables that were added in Portainer, except the secrets the update bot used to have
+    ours = {e["name"] for e in env}
+    if name == "automation":
+        ours |= {"PORTAINER_URL", "PORTAINER_TOKEN", "WATCHTOWER_URL", "WATCHTOWER_TOKEN"}
     env += [e for e in stack.get("Env") or [] if e["name"] not in ours]
     update(ep, stack, text, env, False)
 
@@ -133,13 +139,19 @@ def main(a):
     elif a[0] == "token":
         me = call("GET", "/users/me")["Id"]
         print(call("POST", "/users/%d/tokens" % me, {"password": os.environ["PT_PASS"], "description": a[1]})["rawAPIKey"])
+    elif a[0] == "revoke":
+        me = call("GET", "/users/me")["Id"]
+        old = [t["id"] for t in call("GET", "/users/%d/tokens" % me) or [] if t.get("description") == a[1]]
+        for t in old:
+            call("DELETE", "/users/%d/tokens/%d" % (me, t))
+        print(len(old))
     elif a[0] == "state":
         _, stack = find(a[1])
         if stack is None:
             print("absent")
         else:
-            last = open(a[2], encoding="utf-8").read() if os.path.exists(a[2]) else None
-            print("same" if last is not None and content(stack).strip() == last.strip() else "edited")
+            sent = [open(p, encoding="utf-8").read().strip() for p in a[2:] if os.path.exists(p)]
+            print("same" if content(stack).strip() in sent else "edited")
     elif a[0] == "fetch":
         _, stack = find(a[1])
         sys.stdout.write(content(stack))

@@ -1,7 +1,7 @@
 # VPN-routed torrent stack. Secrets live in .env next to this file (mode 600).
 # Watchtower must NOT update these: recreating gluetun breaks qbittorrent's
-# shared network namespace. update-bot runs `docker compose pull && up -d` here
-# after Watchtower finishes instead.
+# shared network namespace. The host's apt-apply service redeploys this stack after
+# Watchtower finishes instead.
 services:
   gluetun:
     image: qmcgaw/gluetun:latest
@@ -31,6 +31,19 @@ services:
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest
     container_name: qbittorrent
+    # No NET_RAW: raw packets skip gluetun's firewall, so a bad image could otherwise
+    # talk around the VPN and expose your real IP.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
     environment:
       - PUID=1000
       - PGID=1000

@@ -11,7 +11,7 @@ QBT_PASS = os.environ["QBT_PASS"]
 
 DOWNLOADING_STATES = {"downloading", "metaDL", "stalledDL", "checkingDL", "forcedDL", "queuedDL", "allocating"}
 SEEDING_STATES = {"uploading", "stalledUP", "checkingUP", "forcedUP", "queuedUP"}
-PAUSED_STATES = {"pausedDL", "pausedUP"}
+PAUSED_STATES = {"pausedDL", "pausedUP", "stoppedDL", "stoppedUP"}   # qBittorrent 5 says "stopped"
 ERROR_STATES = {"error", "missingFiles", "unknown"}
 
 
@@ -34,6 +34,8 @@ def qbt_get(path, cookie):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 10   # an idle connection must not keep a thread forever
+
     def do_GET(self):
         try:
             cookie = qbt_login()
@@ -86,4 +88,4 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    http.server.HTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    http.server.ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()

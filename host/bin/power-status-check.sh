@@ -9,7 +9,7 @@ mkdir -p /var/lib/power-status
 
 if [ ! -f "$MARKER" ] && [ -n "$WEBHOOK_URL" ]; then
   BOOT_TIME=$(date -Iseconds)
-  curl -s -H "Content-Type: application/json" -A "Mozilla/5.0" \
+  curl -s --retry 5 --retry-all-errors --max-time 20 -H "Content-Type: application/json" -A "Mozilla/5.0" \
     -d "{\"embeds\":[{\"title\":\"Unclean Shutdown Detected\",\"description\":\"The server just came back online after an unexpected power loss or crash — no clean-shutdown marker was found from the previous session.\",\"color\":16733525,\"fields\":[{\"name\":\"Boot Time\",\"value\":\"$BOOT_TIME\"}]}]}" \
     "$WEBHOOK_URL" > /dev/null
 fi

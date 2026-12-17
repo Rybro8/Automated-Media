@@ -1,9 +1,7 @@
 [Unit]
 Description=Power Loss / Clean Shutdown Detector
-DefaultDependencies=no
 After=network-online.target
 Wants=network-online.target
-Before=shutdown.target reboot.target halt.target
 
 [Service]
 Type=oneshot

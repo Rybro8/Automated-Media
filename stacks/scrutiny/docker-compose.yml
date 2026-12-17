@@ -3,10 +3,15 @@
 # the container if a listed disk is gone: after adding or removing a disk, re-run
 # install.sh or edit the list. NVMe drives are listed as /dev/nvme0 (not nvme0n1)
 # and also need the SYS_ADMIN capability (install.sh adds it).
+#
+# Reading S.M.A.R.T. data takes raw access to the disks, and raw access can also write.
+# So this container could take over the host: read the release notes before approving an update.
 services:
   scrutiny:
     image: ghcr.io/analogj/scrutiny:latest-omnibus
     container_name: scrutiny
+    security_opt:
+      - no-new-privileges:true
     cap_add:
       - SYS_RAWIO
     ports:

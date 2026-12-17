@@ -1,56 +1,56 @@
+"""RAID status from /proc/mdstat as JSON, for the dashboard."""
 import http.server
 import json
 import re
 
+MDSTAT = "/host/mdstat"
+LEVEL = re.compile(r"^(raid\d+|linear|multipath|faulty)$")
+
+
+def parse(text):
+    """One entry per array. Anything that isn't active with every disk up is DEGRADED."""
+    arrays = []
+    for block in re.split(r"^(?=md\S+\s*:)", text, flags=re.M)[1:]:
+        header, _, rest = block.partition("\n")
+        name, _, words = header.partition(":")
+        words = words.split()
+        state = words[0] if words else "unknown"
+        disks = re.search(r"\[(\d+)/(\d+)\]\s*\[([U_]+)\]", rest)
+        degraded = state != "active" or "(F)" in header or bool(disks and "_" in disks[3])
+        arrays.append({
+            "name": name.strip(),
+            "state": state,
+            "level": next((w for w in words if LEVEL.match(w)), "unknown"),
+            "total_devices": int(disks[1]) if disks else None,
+            "active_devices": int(disks[2]) if disks else None,
+            "status_string": disks[3] if disks else "",
+            "degraded": degraded,
+            "health": "DEGRADED" if degraded else "HEALTHY",
+        })
+    return arrays
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = 10   # an idle connection must not keep a thread forever
+
     def do_GET(self):
-        with open("/host/mdstat") as f:
-            content = f.read()
-
-        lines = content.split("\n")
-        header_idxs = [i for i, l in enumerate(lines) if re.match(r"^md\d+\s*:", l)]
-
-        arrays = []
-        for n, idx in enumerate(header_idxs):
-            end = header_idxs[n + 1] if n + 1 < len(header_idxs) else len(lines)
-            block_lines = lines[idx:end]
-            header = block_lines[0]
-            name, rest = header.split(":", 1)
-            name = name.strip()
-            parts = rest.strip().split()
-            state = parts[0] if parts else "unknown"
-            level = parts[1] if len(parts) > 1 else "unknown"
-
-            status_line = next((l for l in block_lines[1:] if "[" in l and "/" in l), "")
-            m = re.search(r"\[(\d+)/(\d+)\]\s*\[([U_]+)\]", status_line)
-            if m:
-                total, active, ustring = int(m.group(1)), int(m.group(2)), m.group(3)
-                degraded = "_" in ustring
-            else:
-                total, active, ustring, degraded = None, None, "", False
-
-            arrays.append({
-                "name": name,
-                "state": state,
-                "level": level,
-                "total_devices": total,
-                "active_devices": active,
-                "status_string": ustring,
-                "degraded": degraded,
-                "health": "DEGRADED" if degraded else "HEALTHY",
-            })
-
-        result = arrays[0] if len(arrays) == 1 else {"arrays": arrays}
-
+        try:
+            with open(MDSTAT) as f:
+                arrays = parse(f.read())
+            status, result = 200, arrays[0] if len(arrays) == 1 else {"arrays": arrays}
+        except OSError as e:
+            print(f"can't read {MDSTAT}: {e}", flush=True)
+            status, result = 500, {"error": "mdstat unavailable", "health": "UNKNOWN"}
         body = json.dumps(result).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format, *args):
+    def log_message(self, *args):
         pass
 
+
 if __name__ == "__main__":
-    http.server.HTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    http.server.ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()

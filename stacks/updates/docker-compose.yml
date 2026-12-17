@@ -1,12 +1,16 @@
 # Update tooling. Secrets live in .env next to this file (mode 600).
 #
-# Watchtower only runs when update-bot calls its HTTP API (no periodic polling),
-# and update-bot now waits for it to finish before running apt
+# Watchtower only runs when the host's apt-apply service calls its HTTP API, after you
+# press Approve in Discord. That service waits for it to finish before running apt
 # (a docker-ce upgrade restarts dockerd and would interrupt a Watchtower run).
 services:
   watchtower:
     image: nickfedor/watchtower:latest
     container_name: watchtower
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       # bound to the docker0 bridge: reachable from containers/host, not the LAN
       - "172.17.0.1:8012:8080"
@@ -24,6 +28,8 @@ services:
       - TZ=America/New_York
     labels:
       - com.centurylinklabs.watchtower=true
+      # It can't replace itself while it's answering the request: apt-apply.sh updates it after.
+      - com.centurylinklabs.watchtower.enable=false
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
@@ -31,12 +37,17 @@ services:
   diun:
     image: crazymax/diun:latest
     container_name: diun
+    user: "1000:1000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     command: serve
     environment:
       - TZ=America/New_York
       - LOG_LEVEL=info
       - DIUN_NOTIF_DISCORD_WEBHOOKURL=${DIUN_DISCORD_WEBHOOK:?set DIUN_DISCORD_WEBHOOK in .env}
-      # Read-only filtered proxy (~/stacks/socket-proxy) instead of the raw socket.
+      # Filtered Docker API (~/stacks/socket-proxy) instead of the raw socket.
       - DIUN_PROVIDERS_DOCKER_ENDPOINT=tcp://socket-proxy:2375
     volumes:
       - /home/nas/appdata/diun/data:/data

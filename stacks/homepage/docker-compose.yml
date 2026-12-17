@@ -5,9 +5,19 @@ services:
   homepage:
     image: ghcr.io/gethomepage/homepage:latest
     container_name: homepage
+    cap_drop:
+      - ALL
+    cap_add:   # to hand its files to PUID and then run as that user
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "3000:3000"
     environment:
+      - PUID=1000
+      - PGID=1000
       - HOMEPAGE_ALLOWED_HOSTS=<NAS_LAN_IP>:3000,<NAS_TAILSCALE_IP>:3000
       - HOMEPAGE_VAR_JELLYFIN_KEY=${HOMEPAGE_VAR_JELLYFIN_KEY:-}
       - HOMEPAGE_VAR_SEERR_KEY=${HOMEPAGE_VAR_SEERR_KEY:-}
@@ -25,7 +35,7 @@ services:
       - socket-proxy
     restart: unless-stopped
 
-# Docker access goes through the read-only proxy in ~/stacks/socket-proxy.
+# Docker access goes through the filter in ~/stacks/socket-proxy (no secrets, no changes).
 networks:
   socket-proxy:
     external: true

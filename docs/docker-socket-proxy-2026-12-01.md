@@ -1,5 +1,9 @@
 # Docker socket proxy + stale-socket fix — 2026-12-01
 
+> **Superseded 2026-12-17.** "GET only" wasn't enough: container details include every
+> environment variable, so homepage, diun and weekly-report could read all passwords. Both
+> proxies are now `services/docker-filter`, and update-bot no longer has the socket.
+
 ## Problem
 Homepage widgets errored with `connect ECONNREFUSED /var/run/docker.sock`.
 The approved apt upgrade on 2026-11-29 23:33 UTC (apt-apply.sh) upgraded docker-ce,

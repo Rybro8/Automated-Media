@@ -135,7 +135,6 @@
 
     - FlareSolverr:
         icon: flaresolverr.png
-        href: http://<NAS_LAN_IP>:8191
         description: Cloudflare bypass proxy for indexers
         server: my-docker
         container: flaresolverr

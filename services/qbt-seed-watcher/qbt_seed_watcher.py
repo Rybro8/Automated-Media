@@ -1,5 +1,7 @@
 import json
+import re
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 import os
@@ -11,9 +13,10 @@ DISCORD_WEBHOOK = os.environ["DISCORD_WEBHOOK"]
 
 STATE_FILE = "/data/seed_state.json"
 POLL_SECONDS = 30
+MAX_WAIT = 1800   # back off while qBittorrent refuses the login, or it bans our address
 
 ACTIVE_SEED_STATES = {"uploading", "stalledUP", "queuedUP", "forcedUP", "checkingUP"}
-FINISHED_SEED_STATES = {"pausedUP"}
+FINISHED_SEED_STATES = {"pausedUP", "stoppedUP"}   # qBittorrent 5 says "stopped"
 # Must match qBittorrent's "Excluded file names" list.
 DANGEROUS_EXTS = (".exe", ".scr", ".bat", ".cmd", ".com", ".lnk", ".msi", ".vbs", ".ps1", ".pif", ".jar", ".zipx")
 
@@ -47,66 +50,63 @@ def qbt_post(path, cookie, fields):
         return resp.read()
 
 
-def is_junk(t, cookie):
-    # Every file was skipped by the excluded-names filter: nothing selected, but metadata is known.
-    if t.get("total_size", 0) <= 0 or t.get("size", 0) != 0:
-        return False
+def junk_files(t, cookie):
+    """File names if this torrent is junk, else None. Deleting is permanent, so all must hold:
+    nothing selected, nothing downloaded yet, and every single file is a dangerous type
+    (that's what qBittorrent's excluded-names filter leaves behind)."""
+    if t.get("total_size", 0) <= 0 or t.get("size", 0) != 0 or t.get("completed", 0) != 0:
+        return None
     files = qbt_get(f"/api/v2/torrents/files?hash={t['hash']}", cookie)
-    if not files or any(f.get("priority", 0) != 0 for f in files):
-        return False
-    return any(f.get("name", "").lower().endswith(DANGEROUS_EXTS) for f in files)
+    if not files or any(f.get("priority", 0) != 0 or f.get("progress", 0) > 0 for f in files):
+        return None
+    names = [f.get("name", "") for f in files]
+    return names if all(n.lower().endswith(DANGEROUS_EXTS) for n in names) else None
 
 
-def notify_blocked(torrent, files_desc):
-    embed = {
-        "title": "Blocked junk torrent (removed)",
-        "description": torrent.get("name", "unknown"),
-        "color": 0xFF3B30,
-        "fields": [
-            {"name": "Category", "value": torrent.get("category") or "uncategorized", "inline": True},
-            {"name": "Files", "value": files_desc[:1000] or "-", "inline": False},
-        ],
-        "footer": {"text": "Every file matched qBittorrent's excluded names (executables). Check Sonarr/Radarr for a re-grab."},
-    }
-    body = json.dumps({"embeds": [embed]}).encode()
+def plain(text):
+    """Torrent names come from strangers: no Discord links or formatting."""
+    return re.sub(r"([\\*_~`|>\[\]()#])", r"\\\1", str(text)).replace("://", ":// ")[:1000]
+
+
+def post_embed(embed):
     req = urllib.request.Request(
         DISCORD_WEBHOOK,
-        data=body,
+        data=json.dumps({"embeds": [embed], "allowed_mentions": {"parse": []}}).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
     )
     try:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=10).close()
     except Exception as e:
-        print(f"discord notify failed: {e}", flush=True)
+        print(f"discord notify failed: {type(e).__name__}", flush=True)
 
 
-def notify_discord(torrent, removed=False):
-    ratio = round(torrent.get("ratio", 0), 2)
-    size_gb = round(torrent.get("size", 0) / 1024 / 1024 / 1024, 2)
-    category = torrent.get("category") or "uncategorized"
-    title = "Finished Seeding (removed from client)" if removed else "Finished Seeding"
+def notify_blocked(torrent, names):
+    post_embed({
+        "title": "Blocked junk torrent (removed)",
+        "description": plain(torrent.get("name", "unknown")),
+        "color": 0xFF3B30,
+        "fields": [
+            {"name": "Category", "value": plain(torrent.get("category") or "uncategorized"), "inline": True},
+            {"name": "Files", "value": plain(", ".join(names)) or "-", "inline": False},
+        ],
+        "footer": {"text": "Every file matched qBittorrent's excluded names (executables). Check Sonarr/Radarr for a re-grab."},
+    })
+
+
+def notify_seeded(torrent, removed=False):
     embed = {
-        "title": title,
-        "description": torrent.get("name", "unknown"),
+        "title": "Finished Seeding (removed from client)" if removed else "Finished Seeding",
+        "description": plain(torrent.get("name", "unknown")),
         "color": 0x00F3FF,
         "fields": [
-            {"name": "Category", "value": category, "inline": True},
-            {"name": "Size", "value": f"{size_gb} GB", "inline": True},
-            {"name": "Final Ratio", "value": str(ratio), "inline": True},
+            {"name": "Category", "value": plain(torrent.get("category") or "uncategorized"), "inline": True},
+            {"name": "Size", "value": f"{torrent.get('size', 0) / 1024 ** 3:.2f} GB", "inline": True},
+            {"name": "Final Ratio", "value": f"{torrent.get('ratio', 0):.2f}", "inline": True},
         ],
     }
     if removed:
         embed["footer"] = {"text": "Torrent disappeared from qBittorrent — likely hit its seed limit, but could also be a manual delete."}
-    body = json.dumps({"embeds": [embed]}).encode()
-    req = urllib.request.Request(
-        DISCORD_WEBHOOK,
-        data=body,
-        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
-    )
-    try:
-        urllib.request.urlopen(req, timeout=10)
-    except Exception as e:
-        print(f"discord notify failed: {e}", flush=True)
+    post_embed(embed)
 
 
 def load_state():
@@ -120,14 +120,16 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
+    with open(STATE_FILE + ".tmp", "w") as f:
         json.dump(state, f)
+    os.replace(STATE_FILE + ".tmp", STATE_FILE)
 
 
 def main():
     prev = load_state()
     prev_states = prev.get("states", {})
     prev_info = prev.get("info", {})
+    wait = POLL_SECONDS
     print("qbt seed watcher started", flush=True)
     while True:
         try:
@@ -142,22 +144,24 @@ def main():
                 state = t.get("state")
 
                 try:
-                    if is_junk(t, cookie):
-                        files = qbt_get(f"/api/v2/torrents/files?hash={h}", cookie)
+                    names = junk_files(t, cookie)
+                    if names:
                         qbt_post("/api/v2/torrents/delete", cookie, {"hashes": h, "deleteFiles": "true"})
                         print(f"removed junk torrent: {t.get('name')}", flush=True)
-                        notify_blocked(t, ", ".join(f.get("name", "") for f in files))
+                        notify_blocked(t, names)
                         continue
                 except Exception as e:
                     print(f"junk check failed for {t.get('name')}: {e}", flush=True)
                 new_states[h] = state
-                new_info[h] = t
+                # only what the alert needs: the full record has tracker links with your passkey
+                new_info[h] = {k: t.get(k) for k in ("name", "category") if t.get(k)}
+                new_info[h].update(size=t.get("size") or 0, ratio=round(t.get("ratio") or 0, 2))
                 seen_hashes.add(h)
 
                 old_state = prev_states.get(h)
                 if old_state in ACTIVE_SEED_STATES and state in FINISHED_SEED_STATES:
                     print(f"finished seeding (paused): {t.get('name')}", flush=True)
-                    notify_discord(t, removed=False)
+                    notify_seeded(t)
 
             # Torrents present last poll but gone now: either seed-limit-triggered
             # removal or a manual delete. We can't fully distinguish, but only
@@ -167,15 +171,20 @@ def main():
                 if h not in seen_hashes and (old_state in ACTIVE_SEED_STATES or old_state in FINISHED_SEED_STATES):
                     info = prev_info.get(h, {})
                     print(f"finished seeding (removed): {info.get('name')}", flush=True)
-                    notify_discord(info, removed=True)
+                    notify_seeded(info, removed=True)
 
-            prev_states = new_states
-            prev_info = new_info
-            save_state({"states": prev_states, "info": prev_info})
+            if (new_states, new_info) != (prev_states, prev_info):
+                save_state({"states": new_states, "info": new_info})
+            prev_states, prev_info = new_states, new_info
+            wait = POLL_SECONDS
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                wait = min(wait * 2, MAX_WAIT)
+            print(f"poll error: {e}; next try in {wait}s", flush=True)
         except Exception as e:
             print(f"poll error: {e}", flush=True)
 
-        time.sleep(POLL_SECONDS)
+        time.sleep(wait)
 
 
 if __name__ == "__main__":

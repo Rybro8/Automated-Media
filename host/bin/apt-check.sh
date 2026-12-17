@@ -14,11 +14,12 @@ OUT_DIR=/home/nas/appdata/update-bot/data
 
 apt-get update -qq > /dev/null 2>&1 || true
 
-SIM=$(apt-get -s upgrade 2>/dev/null || true)
+# a broken apt must fail here, not be reported as "no updates"
+SIM=$(apt-get -s upgrade 2>/dev/null)
 PACKAGES=$(printf '%s\n' "$SIM" | awk '/^Inst /{print $2}' | sort -u)
 DEFERRED=$(printf '%s\n' "$SIM" | awk '/deferred due to phasing/{f=1;next} f&&/^  /{for(i=1;i<=NF;i++)print $i;next} {f=0}' | sort -u)
 
-PACKAGES="$PACKAGES" DEFERRED="$DEFERRED" python3 - "$OUT_DIR" <<'PY'
+PACKAGES="$PACKAGES" DEFERRED="$DEFERRED" python3 -I - "$OUT_DIR" <<'PY'
 import json, os, secrets, sys
 from datetime import datetime, timezone
 pk = [p for p in os.environ["PACKAGES"].split() if p]

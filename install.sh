@@ -7,7 +7,7 @@
 # Asks which parts you want, walks you through getting every API key / token
 # (step by step, only for what you picked), writes the .env files (mode 600),
 # and starts the stacks in the right order. Safe to re-run: existing .env values
-# are offered as defaults, and running stacks are just updated.
+# and folders are offered as defaults, and running stacks are just updated.
 #
 #   sudo ./install.sh --render-only /tmp/out   # write rendered files only (no docker, no root)
 set -Eeuo pipefail
@@ -16,7 +16,7 @@ set -Eeuo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RENDER_ONLY=""
 [[ "${1:-}" == "--render-only" ]] && RENDER_ONLY="${2:?usage: --render-only <dir>}"
-[[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+[[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
 # ---------------------------------------------------------------- ui helpers
 if [[ -t 1 ]]; then B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
@@ -61,7 +61,7 @@ ask_secret() {
   local key=$1 prompt=$2 re=${3:-} nospace=${4:-} cur=${V[$1]:-} a
   if [[ -n "$RENDER_ONLY" ]]; then V[$key]=${cur:-RENDERED_${key}}; return; fi
   while true; do
-    read -rsp "  $prompt${cur:+ ${D}[Enter = keep current]${N}}: " a </dev/tty; echo
+    IFS= read -rsp "  $prompt${cur:+ ${D}[Enter = keep current]${N}}: " a </dev/tty; echo
     a=${a:-$cur}
     # tokens are pasted, so stray spaces are stripped; a password is refused instead,
     # since silently dropping its spaces would make the real login differ from what you typed
@@ -94,11 +94,13 @@ ask_webhook() {
 }
 
 load_env() { # merge an existing .env into V (so re-runs keep values)
+  local line k v
   [[ -f $1 ]] || return 0
-  local k v
-  while IFS='=' read -r k v; do
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line == [A-Za-z_]*=* ]] || continue
+    k=${line%%=*}; v=${line#*=}          # only the first "=" separates: keys often end in one
     [[ $v == \'*\' && ${#v} -gt 1 ]] && v=${v:1:${#v}-2}
-    [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [[ -n $v ]] && V[$k]=$v
+    [[ $k =~ ^[A-Za-z0-9_]+$ && -n $v ]] && V[$k]=$v
   done < "$1"
   return 0
 }
@@ -106,54 +108,85 @@ env_quote() { # single-quote values compose would otherwise change (it expands $
   if [[ $1 =~ ^[A-Za-z0-9_./:@%+=,?\&-]*$ ]]; then printf '%s' "$1"; else printf "'%s'" "$1"; fi
 }
 write_env() { # write_env <stack> KEY...   -> $STACKS/<stack>/.env, mode 600
-  local f="$STACKS/$1/.env" k; shift
+  write_env_file "$STACKS/$1/.env" "${@:2}"; own "$STACKS/$1/.env"
+}
+# Settings the bot used to have. It must not get them back from an old .env.
+RETIRED=" PORTAINER_URL PORTAINER_TOKEN WATCHTOWER_URL WATCHTOWER_TOKEN "
+write_env_file() { # write_env_file <path> KEY...   other variables already in the file are kept
+  local f=$1 k extra=(); shift
+  if [[ -f $f ]]; then
+    while IFS='=' read -r k _; do
+      [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ && " $* " != *" $k "* && $RETIRED != *" $k "* && -n ${V[$k]:-} ]] && extra+=("$k")
+    done < "$f"
+    set -- "$@" ${extra[@]+"${extra[@]}"}
+  fi
   # some values are read from files the apps can write: a line break would add extra settings
   for k in "$@"; do
-    [[ ${V[$k]:-} != *[$'\n\r'\']* ]] || die "$k contains a line break or a ' character; not writing it to $f"
+    [[ ${V[$k]:-} != *[[:cntrl:]\']* && ${V[$k]:-} != *\\ ]] || die "$k contains a line break, a control character or a ' character, or ends in \\; not writing it to $f"
   done
   ( umask 077
     { echo "# Written by install.sh $(date -I). Mode 600, never commit."
       for k in "$@"; do printf '%s=%s\n' "$k" "$(env_quote "${V[$k]:-}")"; done; } > "$f.tmp" )
-  chmod 600 "$f.tmp"; mv "$f.tmp" "$f"; own "$f"
+  chmod 600 "$f.tmp"; mv "$f.tmp" "$f"
 }
-own() { [[ -n "$RENDER_ONLY" ]] || chown -R "$PUID:$PGID" "$@"; }
+own() { [[ -n "$RENDER_ONLY" ]] || chown -hRP "$PUID:$PGID" "$@"; }
+mkown() { # mkown <dir>...   make folders for your user; what's already inside isn't touched
+  local d
+  for d in "$@"; do mkdir -p "$d"; [[ -n "$RENDER_ONLY" ]] || chown -h "$PUID:$PGID" "$d"; done
+}
 
 compose_up() { # compose_up <stack> [service...]
   [[ -n "$RENDER_ONLY" ]] && { ok "(render-only) would start $1 ${*:2}"; return; }
   (cd "$STACKS/$1" && docker compose pull -q "${@:2}" && docker compose up -d "${@:2}") \
+    && cp "$STACKS/$1/docker-compose.yml" "$STACKS/$1/.deployed.yml" && own "$STACKS/$1/.deployed.yml" \
     && ok "started $1${2:+ (${*:2})}"
 }
 pt() { # Portainer API helper; session token and password go through the environment
   PT_URL=https://127.0.0.1:9443 PT_CERT="$APPDATA/portainer/certs/cert.pem" PT_JWT="${PT_JWT:-}" \
     python3 "$REPO/host/lib/portainer_stacks.py" "$@"
 }
+leaky() { # leaky <stack> <compose file>   true for the unsafe versions from before 2026-12-17
+  case $1 in
+    socket-proxy) ! grep -q 'docker_filter\.py' "$2" ;;
+    automation)   grep -q '/docker\.sock:' "$2" ;;
+    *) return 1 ;;
+  esac
+}
 # deploy <stack>: through Portainer, so it has full control of the stack (edit, stop,
 # redeploy). A stack already started with plain docker compose is taken over in place.
 # Falls back to docker compose when Portainer isn't part of the install.
 deploy() {
-  local s=$1 f="$STACKS/$1/docker-compose.yml" last="$STACKS/$1/.deployed.yml" st
+  local s=$1 f="$STACKS/$1/docker-compose.yml" last="$STACKS/$1/.deployed.yml" st keep=''
   if [[ -n "$RENDER_ONLY" || -z ${PT_JWT:-} ]]; then compose_up "$s"; return; fi
-  st=$(pt state "$s" "$last") || die "couldn't ask Portainer about the $s stack"
+  st=$(pt state "$s" "$last" "$last.pending") || die "couldn't ask Portainer about the $s stack"
   if [[ $st == edited ]]; then
+    pt fetch "$s" > "$f.portainer" || die "couldn't read the $s stack from Portainer"
     warn "the $s stack was changed in Portainer since the installer last deployed it"
-    if ! yesno "Replace it with the installer's version? (n = keep your Portainer version)" n; then
-      pt fetch "$s" > "$f.tmp" || die "couldn't read the $s stack from Portainer"
-      mv "$f.tmp" "$f"; own "$f"
+    if leaky "$s" "$f.portainer"; then
+      say "    That version lets other containers read all your passwords or control Docker, and update approvals"
+      say "    don't work with it any more. The installer's version fixes that."
+      yesno "Replace it? (a copy of your version is kept)" y || keep=1
+    else
+      yesno "Replace it with the installer's version? (n = keep your Portainer version)" n || keep=1
     fi
+    if [[ $keep ]]; then cp "$f.portainer" "$f"; own "$f"; else own "$f.portainer"; backup "$f.portainer"; fi
+    rm -f "$f.portainer"
   fi
   (cd "$STACKS/$s" && docker compose pull -q) || warn "couldn't pull every image for $s; trying with what's here"
+  # recorded first, so a failed try isn't mistaken for your own edit later
+  [[ $keep ]] || { cp "$f" "$last.pending"; own "$last.pending"; }
   pt deploy "$s" "$f" "$STACKS/$s/.env" || die "Portainer couldn't deploy $s (message above). Fix it and re-run the installer"
-  cp "$f" "$last"; own "$last"
+  [[ $keep ]] || mv "$last.pending" "$last"
   ok "started $s through Portainer"
 }
-foreign_container() { # true if a container with this name exists that isn't from our stack of the same name
+foreign_container() { # foreign_container <name> [stack]   true if it exists but isn't from our stack
   local proj
   [[ -z "$RENDER_ONLY" ]] && docker inspect "$1" >/dev/null 2>&1 || return 1
   proj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null || true)
-  [[ $proj != "$1" ]]
+  [[ $proj != "${2:-$1}" ]]
 }
-wait_file() { # wait_file <path> <seconds>
-  local i; for ((i=0; i<$2; i+=3)); do [[ -s $1 ]] && return 0; sleep 3; done; return 1
+wait_file() { # wait_file <path> <seconds>   a regular file with something in it
+  local i; for ((i=0; i<$2; i+=3)); do [[ -f $1 && -s $1 ]] && return 0; sleep 3; done; return 1
 }
 
 # ---------------------------------------------------------------- preflight
@@ -168,6 +201,15 @@ else
 fi
 PUID=$(id -u "$TARGET_USER" 2>/dev/null || echo 1000); PGID=$(id -g "$TARGET_USER" 2>/dev/null || echo 1000)
 
+# Your choices from last time (folders, VPN provider, which parts), root-only.
+CONF_DIR=$RENDER_ONLY/etc/nas-stack
+SAVED="$CONF_DIR/install.env"
+load_env "$SAVED"
+part() { # part <P_NAME> "question" <y|n>   the default is last time's answer
+  local def=${V[$1]:-$3}
+  if yesno "$2" "$def"; then printf -v "$1" 1; V[$1]=y; else printf -v "$1" ''; V[$1]=n; fi
+}
+
 cat <<EOF
 
 ${B}NAS stack installer${N}
@@ -181,18 +223,18 @@ EOF
 # ---------------------------------------------------------------- 1. choose parts
 step "1/8  What do you want to install?"
 say "  ${D}(the Docker socket proxy is always installed; other parts use it)${N}"
-yesno "Media server: Jellyfin + Seerr (requests)?" y && P_MEDIA=1 || P_MEDIA=
-yesno "Media management: Sonarr, Radarr, Lidarr, Bazarr, Prowlarr, FlareSolverr?" y && P_ARR=1 || P_ARR=
-yesno "Torrenting through a VPN: Gluetun (WireGuard) + qBittorrent?" y && P_VPN=1 || P_VPN=
-yesno "Homepage dashboard?" y && P_HOME=1 || P_HOME=
-yesno "Portainer (web UI that deploys and manages all of these stacks)?" y && P_PORT=1 || P_PORT=
-yesno "Update control: Watchtower + Diun + Discord approval bot + apt approval units?" y && P_UPD=1 || P_UPD=
-yesno "Storage/RAID monitors: mdstat-api + storage-watcher (Discord alerts)?" y && P_MON=1 || P_MON=
-yesno "Scrutiny (disk health / S.M.A.R.T. dashboard)?" y && P_SCRUT=1 || P_SCRUT=
-P_WEEKLY=; if [[ $P_MEDIA ]] && yesno "Weekly Discord report (storage, updates, Seerr requests)?" y; then P_WEEKLY=1; fi
-P_QBTX=; if [[ $P_VPN ]] && yesno "qBittorrent helpers: seeding alerts + dashboard stats?" y; then P_QBTX=1; fi
-yesno "Cloudflare Tunnel (public access to Jellyfin without opening ports)?" n && P_CF=1 || P_CF=
-yesno "Power-loss alert (Discord message after an unclean shutdown)?" y && P_PWR=1 || P_PWR=
+part P_MEDIA "Media server: Jellyfin + Seerr (requests)?" y
+part P_ARR   "Media management: Sonarr, Radarr, Lidarr, Bazarr, Prowlarr, FlareSolverr?" y
+part P_VPN   "Torrenting through a VPN: Gluetun (WireGuard) + qBittorrent?" y
+part P_HOME  "Homepage dashboard?" y
+part P_PORT  "Portainer (web UI that deploys and manages all of these stacks)?" y
+part P_UPD   "Update control: Watchtower + Diun + Discord approval bot + apt approval units?" y
+part P_MON   "Storage/RAID monitors: mdstat-api + storage-watcher (Discord alerts)?" y
+part P_SCRUT "Scrutiny (disk health / S.M.A.R.T. dashboard)?" y
+P_WEEKLY=; [[ $P_MEDIA ]] && part P_WEEKLY "Weekly Discord report (storage, updates, Seerr requests)?" y
+P_QBTX=;   [[ $P_VPN ]]   && part P_QBTX "qBittorrent helpers: seeding alerts + dashboard stats?" y
+part P_CF    "Cloudflare Tunnel (public access to Jellyfin without opening ports)?" n
+part P_PWR   "Power-loss alert (Discord message after an unclean shutdown)?" y
 
 # ---------------------------------------------------------------- 2. dependencies
 step "2/8  Dependencies"
@@ -244,6 +286,10 @@ if [[ -z "$RENDER_ONLY" ]]; then
   fi
   systemctl enable --now docker >/dev/null 2>&1 || true
   docker info >/dev/null 2>&1 || die "the Docker daemon isn't running (check: systemctl status docker)"
+  if [[ -z $P_PORT ]] && docker inspect portainer >/dev/null 2>&1 && ! foreign_container portainer; then
+    # its stacks must be changed through it: plain compose would overwrite your edits there
+    P_PORT=1; V[P_PORT]=y; say "  Portainer is already installed and manages your stacks, so the installer will use it."
+  fi
   ok "docker $(docker version -f '{{.Server.Version}}'), compose $(docker compose version --short)"
 
   # Kernel features the containers bind-mount
@@ -282,6 +328,24 @@ step "3/8  Basic settings"
 DEF_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo America/New_York)
 DEF_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
 DEF_TS=$(tailscale ip -4 2>/dev/null | head -1 || true)
+if [[ -z "$RENDER_ONLY" ]]; then
+  # Installed before these settings were saved? Read them from the running containers, so
+  # pressing Enter doesn't point your apps at new, empty folders.
+  mount_of() { docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$2\"}}{{.Source}}{{end}}{{end}}" "$1" 2>/dev/null || true; }
+  for c in sonarr radarr prowlarr jellyfin qbittorrent; do
+    m=$(mount_of $c /config); [[ -z ${V[APPDATA]:-} && $m == /*/$c ]] && V[APPDATA]=${m%/*}
+  done
+  for c in sonarr radarr qbittorrent; do
+    m=$(mount_of $c /data); [[ -z ${V[DATA_DIR]:-} && $m == /* ]] && V[DATA_DIR]=$m
+  done
+  for c in portainer sonarr jellyfin homepage socket-proxy; do
+    m=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' $c 2>/dev/null || true)
+    [[ -z ${V[STACKS]:-} && $m == /*/* && -f $m/docker-compose.yml ]] && V[STACKS]=${m%/*}
+  done
+  vpn_env() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' gluetun 2>/dev/null | sed -n "s/^$1=//p" || true; }
+  [[ ${V[VPN_PROVIDER]:-} ]] || V[VPN_PROVIDER]=$(vpn_env VPN_SERVICE_PROVIDER)
+  [[ ${V[VPN_COUNTRY]:-} ]]  || V[VPN_COUNTRY]=$(vpn_env SERVER_COUNTRIES)
+fi
 PATH_RE='^/[A-Za-z0-9._/-]+$'; IP_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 ask_req TZ_NAME  "Time zone" '^[A-Za-z0-9_+/-]+$' America/New_York "${DEF_TZ:-America/New_York}"
 ask_req DATA_DIR "Data/media folder (your big disk or RAID mount)" "$PATH_RE" /mnt/data /mnt/data
@@ -297,12 +361,31 @@ if [[ -z "$RENDER_ONLY" ]]; then
 fi
 TZ_NAME=${V[TZ_NAME]} DATA_DIR=${V[DATA_DIR]} APPDATA=${V[APPDATA]} STACKS=${V[STACKS]}
 LAN_IP=${V[LAN_IP]} TS_IP=${V[TS_IP]:-${V[LAN_IP]}}
+if [[ -z "$RENDER_ONLY" ]]; then
+  # Real paths, and none inside the data folder: the download and media apps can write to all
+  # of that, so they could read your passwords there or change files that root runs.
+  DATA_DIR=$(realpath -m "$DATA_DIR"); APPDATA=$(realpath -m "$APPDATA"); STACKS=$(realpath -m "$STACKS")
+  for d in "$DATA_DIR" "$APPDATA" "$STACKS"; do
+    case $d in /|/home|/mnt|/media|/var|/opt|/root|/tmp|"$USER_HOME") die "$d holds other things too. Pick a separate folder, like /mnt/data or $USER_HOME/appdata";; esac
+    case $d/ in /etc/*|/usr/*|/boot/*|/dev/*|/proc/*|/sys/*|/run/*|/bin/*|/sbin/*|/lib/*|/lib32/*|/lib64/*|/var/lib/docker/*) die "$d is a system folder; pick another one";; esac
+  done
+  for d in "$APPDATA" "$STACKS" "$REPO"; do
+    [[ $d/ != "$DATA_DIR"/* ]] || die "$d is inside the data folder $DATA_DIR, which the download apps can write to. To move it without losing anything: stop the containers (docker stop \$(docker ps -q)), run 'sudo mv $d $USER_HOME/', then start the installer again and enter the new path"
+    [[ $DATA_DIR/ != "$d"/* ]] || die "the data folder $DATA_DIR can't be inside $d"
+  done
+  [[ $APPDATA/ != "$STACKS"/* && $STACKS/ != "$APPDATA"/* ]] || die "the app config and stacks folders can't be inside each other"
+  V[DATA_DIR]=$DATA_DIR V[APPDATA]=$APPDATA V[STACKS]=$STACKS
+fi
 if [[ -n "$RENDER_ONLY" ]]; then APPDATA="$RENDER_ONLY${APPDATA#$RENDER_ONLY}"; STACKS="$RENDER_ONLY${STACKS#$RENDER_ONLY}"; fi
 GH_USER=""; [[ $P_HOME ]] && { ask_req GH_USER "GitHub username for the dashboard bookmark (optional)" '^[A-Za-z0-9-]{0,39}$' ""; GH_USER=${V[GH_USER]}; }
 
-if [[ -z "$RENDER_ONLY" ]] && ! mountpoint -q "$DATA_DIR"; then
-  warn "$DATA_DIR is not a separate mount. Fine for a test VM; on a real NAS mount your data disk/RAID there first."
-  yesno "Continue anyway?" y || exit 1
+on_os_disk() { # true if this folder is (or would be created) on the same disk as /
+  local d=$1; while [[ ! -e $d ]]; do d=$(dirname "$d"); done
+  [[ $(stat -c %d "$d") == "$(stat -c %d /)" ]]
+}
+if [[ -z "$RENDER_ONLY" ]] && on_os_disk "$DATA_DIR"; then
+  warn "$DATA_DIR is not on a separate disk. Fine for a test VM; on a real NAS mount your data disk/RAID there first."
+  yesno "Continue anyway? (n if your data disk just isn't mounted right now)" n || exit 1
 fi
 
 # ---------------------------------------------------------------- 4. docker config + files
@@ -310,14 +393,16 @@ step "4/8  Docker config and files"
 if [[ -z "$RENDER_ONLY" ]]; then
   usermod -aG docker "$TARGET_USER" && ok "$TARGET_USER is in the docker group (log out/in to use docker without sudo)"
   # live-restore: containers keep running while dockerd restarts (e.g. during docker-ce upgrades)
-  python3 - <<'PY'
+  python3 -I - <<'PY'
 import json, os
 p = "/etc/docker/daemon.json"
 cfg = json.load(open(p)) if os.path.exists(p) and os.path.getsize(p) else {}
 if cfg.get("live-restore") is not True:
     cfg["live-restore"] = True
     os.makedirs("/etc/docker", exist_ok=True)
-    json.dump(cfg, open(p, "w"), indent=2)
+    with open(p + ".tmp", "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(p + ".tmp", p)
     print("  set live-restore in /etc/docker/daemon.json")
 PY
   systemctl reload docker 2>/dev/null || systemctl restart docker
@@ -337,45 +422,92 @@ render() { # render <src> <dst>
       -e "s#https://github.com/<your-username>#https://github.com/${GH_USER:-}#g" \
       "$1" > "$2"
 }
+# put_file <src> <dst>: copy into a folder a container can write to. A link planted at <dst>
+# is replaced, never followed (this runs as root).
+put_file() {
+  [[ ! -L $(dirname "$2") ]] || die "$(dirname "$2") is a symlink; not writing through it"
+  cp -T --remove-destination "$1" "$2"
+}
 # backup <file>: keep a dated copy of a file about to be replaced (once per version of it)
 backup() {
   local b
-  [[ -f $1 ]] || return 0
+  [[ -f $1 && ! -L $1 ]] || return 0
   for b in "$1".bak-*; do [[ -f $b ]] && cmp -s "$1" "$b" && return 0; done
-  b="$1.bak-$(date +%Y%m%d-%H%M%S)"; cp -p "$1" "$b"; say "  kept a copy of your previous version: $b"
+  b="$1.bak-$(date +%Y%m%d-%H%M%S)"; cp -pP "$1" "$b"; say "  kept a copy of your previous version: $b"
 }
 render_stack() {
   local f="$STACKS/$1/docker-compose.yml"
   render "$REPO/stacks/$1/docker-compose.yml" "$f.tmp"
   # changed by hand (or not ours) since the last deploy: don't lose it
   cmp -s "$f" "$STACKS/$1/.deployed.yml" || cmp -s "$f" "$f.tmp" || backup "$f"
-  mv "$f.tmp" "$f"; load_env "$STACKS/$1/.env"; return 0
+  mv "$f.tmp" "$f"; own "$STACKS/$1"; load_env "$STACKS/$1/.env"; return 0
+}
+# put_script <repo file> <dst> <container>...: a script containers run. Running containers keep
+# the old file, so they're restarted after their deploy if it changed. The list is on disk, so
+# it isn't forgotten if the installer stops halfway.
+RESTART_LIST="$CONF_DIR/restart"; mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
+put_script() {
+  mkown "$(dirname "$2")"
+  cmp -s "$1" "$2" && [[ ! -L $2 ]] && return 0
+  printf '%s\n' "${@:3}" >> "$RESTART_LIST"
+  backup "$2"; put_file "$1" "$2"; chmod 644 "$2"; own "$2"
+}
+restart_changed() { # restart_changed <container>...   those with a new script
+  local c
+  [[ -z "$RENDER_ONLY" ]] || return 0
+  for c in "$@"; do
+    grep -qsx "$c" "$RESTART_LIST" || continue
+    docker restart "$c" >/dev/null || { warn "couldn't restart $c; re-run the installer to try again"; continue; }
+    sed -i "/^$c\$/d" "$RESTART_LIST"; ok "restarted $c with its new version"
+  done
 }
 # put_config <new> <dst> <record>: install a config file you may have customised. It's only
 # replaced while it's still exactly what the installer last wrote (<record>); otherwise yours
 # stays and the installer's version goes next to it as <dst>.new.
 put_config() {
   mkdir -p "$(dirname "$2")" "$(dirname "$3")"
-  if [[ ! -e $2 ]] || cmp -s "$1" "$2" || cmp -s "$2" "$3"; then
-    cp "$1" "$2"; cp "$1" "$3"; rm -f "$2.new"
+  if [[ ! -f $2 || -L $2 ]] || cmp -s "$1" "$2" || cmp -s "$2" "$3"; then
+    put_file "$1" "$2"; cp "$1" "$3"; rm -f "$2.new"
   else
-    cp "$1" "$2.new"; say "  kept your own $2 (installer's version: $(basename "$2").new)"
+    put_file "$1" "$2.new"; say "  kept your own $2 (installer's version: $(basename "$2").new)"
   fi
   rm -f "$1"
 }
 
-mkdir -p "$STACKS" "$APPDATA"
+mkown "$STACKS" "$APPDATA"
 render_stack socket-proxy
 [[ $P_MEDIA ]] && { render_stack media
   [[ -e /dev/dri || -n "$RENDER_ONLY" ]] || { sed -i '/^    devices:$/,+1d' "$STACKS/media/docker-compose.yml"; warn "no /dev/dri (no GPU in this VM): Jellyfin will transcode on the CPU"; }
-  mkdir -p "$APPDATA"/{jellyfin,seerr}; }
-[[ $P_ARR ]]   && { render_stack arr; mkdir -p "$APPDATA"/{prowlarr,sonarr,radarr,lidarr,bazarr}; }
-[[ $P_VPN ]]   && { render_stack pirate; mkdir -p "$APPDATA"/{gluetun,qbittorrent}; }
-[[ $P_HOME ]]  && { render_stack homepage; mkdir -p "$APPDATA/homemanager-images"; }
-[[ $P_UPD ]]   && { render_stack updates; mkdir -p "$APPDATA/diun/data"; render "$REPO/config/diun/diun.yml" "$STACKS/updates/.diun.tmp"
-  put_config "$STACKS/updates/.diun.tmp" "$APPDATA/diun/diun.yml" "$STACKS/updates/.installed/diun.yml"; }
+  mkown "$APPDATA"/{jellyfin,seerr}; }
+[[ $P_ARR ]]   && { render_stack arr; mkown "$APPDATA"/{prowlarr,sonarr,radarr,lidarr,bazarr}; }
+[[ $P_VPN ]]   && { render_stack pirate; mkown "$APPDATA"/{gluetun,qbittorrent}; }
+[[ $P_HOME ]]  && { render_stack homepage; mkown "$APPDATA"/{homemanager,homemanager-images}; }
+[[ $P_UPD ]]   && { render_stack updates; mkown "$APPDATA"/diun{,/data}; own "$APPDATA/diun/data"
+  render "$REPO/config/diun/diun.yml" "$STACKS/updates/.diun.tmp"
+  put_config "$STACKS/updates/.diun.tmp" "$APPDATA/diun/diun.yml" "$STACKS/updates/.installed/diun.yml"; own "$APPDATA/diun/diun.yml"; }
+flaresolverr_host() { # the address Prowlarr uses, unless it's already the internal one
+  cd / && runuser -u "$TARGET_USER" -- timeout 20 python3 -I - "$APPDATA/prowlarr/prowlarr.db" <<'PY'
+import json, sqlite3, sys
+from urllib.parse import quote
+try:
+    db = sqlite3.connect("file:%s?mode=ro" % quote(sys.argv[1]), uri=True)
+    for (settings,) in db.execute("SELECT Settings FROM IndexerProxies WHERE Implementation = 'FlareSolverr'"):
+        host = str(json.loads(settings).get("host", ""))
+        if "//flaresolverr:" not in host:
+            print(ascii(host)[:100])
+            break
+except (sqlite3.Error, ValueError, TypeError, AttributeError):
+    print("an address I couldn't read")
+PY
+}
+if [[ $P_ARR && -f $APPDATA/prowlarr/prowlarr.db && -z "$RENDER_ONLY" ]] && old=$(flaresolverr_host) && [[ $old ]]; then
+  # don't break a working setup: keep the port until Prowlarr uses the internal name
+  sed -i 's/^    container_name: flaresolverr$/&\n    ports:\n      - "8191:8191"/' "$STACKS/arr/docker-compose.yml"
+  warn "Prowlarr still reaches FlareSolverr at $old, so its port stays open on your network."
+  say "    To close it: Prowlarr → Settings → Indexers → FlareSolverr → Host http://flaresolverr:8191 → Save, then re-run this."
+fi
 [[ $P_CF ]]    && render_stack cloudflared
-[[ $P_PORT ]]  && { render_stack portainer; mkdir -p "$APPDATA/portainer"; }
+[[ $P_PORT ]]  && { render_stack portainer; mkdir -p "$APPDATA/portainer"; }   # Portainer's own (root) data
 if [[ $P_SCRUT ]] && foreign_container scrutiny; then
   warn "a 'scrutiny' container already exists that this installer didn't create; leaving it alone"
   P_SCRUT=
@@ -394,6 +526,13 @@ if [[ $P_SCRUT ]]; then
     mv "$f.tmp" "$f"; ok "Scrutiny will watch: ${DISKS//$'\n'/ }"
   fi
 fi
+# earlier versions gave the update bot a Portainer admin token
+OLD_BOT_TOKEN=$(sed -n 's/^PORTAINER_TOKEN=//p' "$STACKS/automation/.env" 2>/dev/null || true)
+OLD_TOKEN_HELP="the update bot's old Portainer admin token may still work. Delete it: log in to Portainer as the user you gave this installer before → My account → Access tokens → update-bot"
+if [[ -z $P_UPD && -z "$RENDER_ONLY" ]] && docker inspect update-bot >/dev/null 2>&1; then
+  die "the update bot is already installed, and this version changes how it works. Re-run and answer y to update control, or remove the bot first (docker rm -f update-bot)"
+fi
+[[ $P_UPD || -z $OLD_BOT_TOKEN ]] || warn "$OLD_TOKEN_HELP"
 AUTO=()
 [[ $P_MON ]]    && { [[ $MDSTAT_SKIP ]] || AUTO+=(mdstat-api); AUTO+=(storage-watcher); }
 [[ $P_WEEKLY ]] && AUTO+=(weekly-report)
@@ -411,20 +550,27 @@ if ((${#AUTO[@]})); then
   fi
   awk -v keep="$keep" '/^services:/ {s=1; print; next} /^[^ #]/ {s=0; skip=0}
     s && /^  [a-z0-9-]+:$/ {n=$1; sub(/:$/, "", n); skip = !index(keep, " " n " ")} !skip' "$f" > "$f.tmp"
-  mv "$f.tmp" "$f"
-  for s in "${AUTO[@]}"; do
-    mkdir -p "$APPDATA/$s"
-    for p in "$REPO"/services/"$s"/*.py; do
-      cmp -s "$p" "$APPDATA/$s/$(basename "$p")" || backup "$APPDATA/$s/$(basename "$p")"
-      cp "$p" "$APPDATA/$s/"
-    done
+  mv "$f.tmp" "$f"; own "$f"
+  for d in qbt-seed-watcher/data storage-watcher/data weekly-report/data update-bot/{botdata,data}; do
+    mkown "$APPDATA/${d%/*}" "$APPDATA/$d"; own "$APPDATA/$d"   # these used to run as root
   done
-  [[ $keep == *" update-bot "* ]] && { mkdir -p "$APPDATA/update-bot"; cp "$REPO/host/lib/portainer_stacks.py" "$APPDATA/update-bot/"; }
-  mkdir -p "$APPDATA"/{qbt-seed-watcher,storage-watcher,weekly-report}/data "$APPDATA"/update-bot/{botdata,data}
 fi
 if [[ -z "$RENDER_ONLY" ]]; then
-  for d in media/movies media/tv media/music downloads; do mkdir -p "$DATA_DIR/$d"; done
-  own "$APPDATA" "$STACKS" "$DATA_DIR/media" "$DATA_DIR/downloads"
+  # the apps can rename things in here; a link would send root, or Jellyfin, somewhere else
+  for d in media media/movies media/tv media/music downloads .nas-usage; do
+    [[ ! -L $DATA_DIR/$d ]] || die "$DATA_DIR/$d is a symlink. Use the real folder as data folder, or replace the link with a real folder"
+    mkown "$DATA_DIR/$d"
+  done
+fi
+# a container of the same name from somewhere else would stop the install halfway
+if [[ -z "$RENDER_ONLY" ]]; then
+  clash=()
+  for s in socket-proxy ${P_MEDIA:+media} ${P_ARR:+arr} ${P_VPN:+pirate} ${P_HOME:+homepage} ${P_UPD:+updates} ${P_CF:+cloudflared} ${AUTO[0]:+automation}; do
+    for c in $(sed -n 's/^    container_name: *//p' "$STACKS/$s/docker-compose.yml"); do
+      foreign_container "$c" "$s" && clash+=("$c")
+    done
+  done
+  ((${#clash[@]} == 0)) || die "these containers already exist but belong to another setup: ${clash[*]}. Nothing was started. Stop and remove them first (docker rm -f <name>; their folders stay), then re-run"
 fi
 ok "compose files in $STACKS, app config in $APPDATA"
 
@@ -455,6 +601,7 @@ if [[ $P_VPN ]]; then
   ask_req WIREGUARD_ADDRESSES "WireGuard Address (IPv4/CIDR)" '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$' 10.64.12.34/32
 fi
 
+[[ $P_PWR && -z "$RENDER_ONLY" ]] && load_env /etc/power-status.env
 if [[ $P_UPD || $P_MON || $P_WEEKLY || $P_QBTX || $P_PWR ]]; then
   guide "Discord webhooks (alerts land in a Discord channel)" \
     "In your Discord server: Server Settings → Integrations → Webhooks → New Webhook" \
@@ -474,17 +621,19 @@ if [[ $P_UPD ]]; then
     "Open the Bot tab → Reset Token → Copy (shown once)" \
     "Open OAuth2 → URL Generator: tick scope 'bot', then permissions View Channels, Send Messages, Embed Links, Read Message History" \
     "Open the generated URL and add the bot to your server" \
-    "Create a text channel named exactly #updates. The bot posts there"
+    "Create a text channel named exactly #updates. The bot posts there" \
+    "Back in the developer portal, Installation → Install Link: None, then Bot tab → turn off 'Public Bot', so nobody else can add it"
   ask_secret UPDATE_BOT_TOKEN "Bot token" '^[A-Za-z0-9._-]{50,}$'
   guide "Your Discord user ID (only these IDs can press Approve)" \
     "Discord → User Settings → Advanced → turn on Developer Mode" \
     "Right-click your own name → Copy User ID (a long number)" \
     "Several people? Separate the IDs with commas"
   ask_req APPROVER_IDS "Approver user ID(s)" '^[0-9]{15,20}(,[0-9]{15,20})*$' 123456789012345678
+  # other containers could read the one made by earlier versions: make a new one once
+  [[ -f $CONF_DIR/updater.env ]] || V[WATCHTOWER_HTTP_API_TOKEN]=$(openssl rand -hex 24)
   V[WATCHTOWER_HTTP_API_TOKEN]=${V[WATCHTOWER_HTTP_API_TOKEN]:-${V[WATCHTOWER_TOKEN]:-$(openssl rand -hex 24)}}
   V[WATCHTOWER_TOKEN]=${V[WATCHTOWER_HTTP_API_TOKEN]}
-  V[WATCHTOWER_URL]=${V[WATCHTOWER_URL]:-http://${DOCKER_GW}:8012/v1/update}   # the bot POSTs here
-  ok "generated a Watchtower API token (shared by Watchtower and the bot)"
+  ok "Watchtower API token ready (for Watchtower and the update script, not for the bot)"
 fi
 
 if [[ $P_CF ]]; then
@@ -537,6 +686,11 @@ fi
 [[ $P_UPD ]] && write_env updates WATCHTOWER_HTTP_API_TOKEN DIUN_DISCORD_WEBHOOK
 [[ $P_CF ]]  && write_env cloudflared TUNNEL_TOKEN
 
+# remember the choices for next time
+mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"
+write_env_file "$SAVED" TZ_NAME DATA_DIR APPDATA STACKS GH_USER VPN_PROVIDER VPN_COUNTRY \
+  P_MEDIA P_ARR P_VPN P_HOME P_PORT P_UPD P_MON P_SCRUT P_WEEKLY P_QBTX P_CF P_PWR
+
 # ---------------------------------------------------------------- 6. start the apps
 step "6/8  Starting the apps"
 PT_JWT=
@@ -564,11 +718,12 @@ if [[ $P_PORT ]]; then
       ask_secret PORTAINER_ADMIN_PASSWORD "Portainer password" '' raw
     done
     if [[ -n $PT_JWT ]]; then ok "logged in to Portainer; it will deploy the stacks"
-    else yesno "Couldn't log in to Portainer. Start the stacks with plain docker compose instead (Portainer shows those as Limited)?" n \
+    else yesno "Couldn't log in to Portainer. Start the stacks with plain docker compose instead? That replaces changes you made in Portainer" n \
            || die "stopped. Re-run the installer once you have the Portainer login"; fi
   fi
 fi
-deploy socket-proxy
+put_script "$REPO/services/docker-filter/docker_filter.py" "$APPDATA/docker-filter/docker_filter.py" socket-proxy socket-proxy-logs
+deploy socket-proxy; restart_changed socket-proxy socket-proxy-logs
 [[ $P_VPN ]]   && deploy pirate
 [[ $P_ARR ]]   && deploy arr
 [[ $P_MEDIA ]] && deploy media
@@ -588,25 +743,47 @@ if [[ $P_SCRUT ]]; then
 fi
 
 # ---------------------------------------------------------------- 7. keys the apps generate
+own_url() { # own_url KEY <port>   follow a changed LAN IP, but keep an address you set yourself
+  [[ -n ${V[$1]:-} && ! ${V[$1]} =~ ^http://([0-9]{1,3}\.){3}[0-9]{1,3}:$2$ ]] || V[$1]=http://$LAN_IP:$2
+}
 step "7/8  API keys from the apps"
+APIKEY_RE='^[A-Za-z0-9_-]{20,}$'   # what a key read from an app's config must look like
 arr_key() { # arr_key <app> -> reads <ApiKey> from the app's config.xml
   local f="$APPDATA/$1/config.xml"
   if [[ -n "$RENDER_ONLY" ]]; then echo "RENDERED_$1"; return; fi
-  wait_file "$f" 120 || { warn "$1 hasn't written its config yet"; return; }
-  sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p' "$f" | head -1
+  wait_file "$f" 120 || { warn "$1 hasn't written its config yet" >&2; return 0; }
+  timeout 10 sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p' "$f" | head -1
 }
 if [[ $P_ARR ]]; then
   say "  Sonarr, Radarr, Lidarr and Prowlarr create their API keys on first start. Reading them…"
   for app in sonarr radarr lidarr prowlarr; do
     k=$(arr_key $app); up=${app^^}
-    if [[ -n $k ]]; then V[HOMEPAGE_VAR_${up}_KEY]=$k; ok "$app key found"
+    if [[ $k =~ $APIKEY_RE || -n "$RENDER_ONLY" ]]; then V[HOMEPAGE_VAR_${up}_KEY]=$k; ok "$app key found"
     else guide "$app API key" "Open http://$LAN_IP:$(case $app in sonarr) echo 8989;; radarr) echo 7878;; lidarr) echo 8686;; prowlarr) echo 9696;; esac)" "Settings → General → Security → API Key → copy"
          ask_secret "HOMEPAGE_VAR_${up}_KEY" "$app API key" '^[a-f0-9]{32}$'; fi
   done
   bz="$APPDATA/bazarr/config/config.yaml"
   if [[ -z "$RENDER_ONLY" ]] && wait_file "$bz" 120; then
-    k=$(awk '/^auth:/{f=1;next} f&&/^[^ ]/{f=0} f&&/apikey:/{print $2; exit}' "$bz")
-    [[ -n $k ]] && { V[HOMEPAGE_VAR_BAZARR_KEY]=$k; ok "bazarr key found"; }
+    k=$(timeout 10 awk '/^auth:/{f=1;next} f&&/^[^ ]/{f=0} f&&/apikey:/{print $2; exit}' "$bz" || true)
+    [[ $k =~ $APIKEY_RE ]] && { V[HOMEPAGE_VAR_BAZARR_KEY]=$k; ok "bazarr key found"; }
+  fi
+  # These apps can run commands and delete media, and every container and device on your
+  # network can reach them, so a login must be required from local addresses too.
+  open_apps=()
+  if [[ -z "$RENDER_ONLY" ]]; then
+    for app in sonarr radarr lidarr prowlarr; do
+      a=$(timeout 10 sed -n 's:.*<AuthenticationMethod>\(.*\)</AuthenticationMethod>.*:\1:p;s:.*<AuthenticationRequired>\(.*\)</AuthenticationRequired>.*:\1:p' "$APPDATA/$app/config.xml" 2>/dev/null || true)
+      [[ $a == *None* || $a == *External* || $a == *DisabledForLocalAddresses* || -z $a ]] && open_apps+=("$app")
+    done
+    a=$(timeout 10 awk '/^auth:/{f=1;next} f&&/^[^ ]/{f=0} f&&/ type:/{print $2; exit}' "$bz" 2>/dev/null || true)
+    [[ $a == form || $a == basic ]] || open_apps+=(bazarr)
+  fi
+  if ((${#open_apps[@]})); then
+    warn "no login required yet, at least from your own network: ${open_apps[*]}"
+    guide "Turn on logins (do this before anything else)" \
+      "Sonarr :8989, Radarr :7878, Lidarr :8686, Prowlarr :9696: open each, set Authentication to Forms, Authentication Required to Enabled, and pick a username and password" \
+      "Bazarr http://$LAN_IP:6767: Settings → General → Security → Authentication: Form, username and password → Save"
+    pause
   fi
   [[ -n ${V[HOMEPAGE_VAR_BAZARR_KEY]:-} ]] || { guide "Bazarr API key" "Open http://$LAN_IP:6767" "Settings → General → Security → API Key → copy"; ask_secret HOMEPAGE_VAR_BAZARR_KEY "Bazarr API key" '^[a-f0-9]{32}$'; }
 fi
@@ -621,7 +798,7 @@ QBT_CONF="$APPDATA/qbittorrent/qBittorrent/qBittorrent.conf"
 qbt_set_login() {
   wait_file "$QBT_CONF" 180 || { warn "qBittorrent hasn't written $QBT_CONF yet (is the VPN up? docker logs gluetun)"; return 1; }
   docker stop qbittorrent >/dev/null || return 1
-  if ! QBT_USER=$1 QBT_PASS=$2 python3 - "$QBT_CONF" <<'PY'
+  if ! QBT_USER=$1 QBT_PASS=$2 timeout 30 python3 -I - "$QBT_CONF" <<'PY'
 import base64, hashlib, os, stat, sys
 
 # The qBittorrent folder is writable by the (internet-facing) container and this
@@ -631,7 +808,7 @@ import base64, hashlib, os, stat, sys
 d, name = os.path.split(sys.argv[1])
 try:
     dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
 except OSError as e:
     sys.exit("  ! not editing %s: %s (a symlink there is refused on purpose)" % (sys.argv[1], e.strerror))
 st = os.fstat(fd)
@@ -725,7 +902,7 @@ qbt_temp_pass() { # temporary password from the *current* container start only, 
   local since i p
   since=$(docker inspect -f '{{.State.StartedAt}}' qbittorrent 2>/dev/null) || return 0
   for ((i=0; i<30; i++)); do
-    p=$(docker logs --since "$since" qbittorrent 2>&1 | sed -n 's/.*temporary password is provided for this session: *//p' | tail -1 | tr -d '\r[:space:]')
+    p=$(docker logs --since "$since" qbittorrent 2>&1 | sed -n 's/.*temporary password is provided for this session: *//p' | tail -1 | tr -cd '[:alnum:]')
     [[ -n $p ]] && { printf '%s' "$p"; return 0; }
     sleep 3
   done
@@ -733,8 +910,8 @@ qbt_temp_pass() { # temporary password from the *current* container start only, 
 
 if [[ $P_VPN ]]; then
   say "  Choose qBittorrent's web login. The installer sets it for you (no temporary password)."
-  ask_req QBT_USER "qBittorrent username" '^[A-Za-z0-9._@-]+$' admin admin
-  ask_secret QBT_PASS "qBittorrent password (6+ characters, no spaces or ')" "^[^']{6,}\$" nospace
+  ask_req QBT_USER "qBittorrent username" '^[A-Za-z0-9][A-Za-z0-9._@-]*$' admin admin
+  ask_secret QBT_PASS "qBittorrent password (6+ characters, no spaces or ', not ending in \\)" "^[^']{5,}[^'\\\\]\$" nospace
   rc=0
   if [[ -n "$RENDER_ONLY" ]]; then
     ok "(render-only) would write the qBittorrent login into qBittorrent.conf"
@@ -762,21 +939,25 @@ if [[ $P_VPN ]]; then
        pause ;;
   esac
   V[HOMEPAGE_VAR_QBITTORRENT_PASSWORD]=${V[QBT_PASS]}
-  V[QBT_URL]=${V[QBT_URL]:-http://${LAN_IP}:8080}
+  own_url QBT_URL 8080
 fi
 
 if [[ $P_MEDIA ]]; then
-  guide "Jellyfin API key (copied from Jellyfin itself, not from Seerr)" \
-    "Open http://$LAN_IP:8096 and finish the setup wizard (admin user; add libraries /data/media/movies, /data/media/tv, /data/media/music)" \
-    "In Jellyfin: ☰ → Dashboard → API Keys → + → name it 'homepage' → copy the key" \
-    "Paste it below. The dashboard uses it to show what's playing"
-  ask_secret HOMEPAGE_VAR_JELLYFIN_KEY "Jellyfin API key (from port 8096)" '^[a-f0-9]{32}$'
+  if [[ $P_HOME ]]; then
+    guide "Jellyfin API key (copied from Jellyfin itself, not from Seerr)" \
+      "Open http://$LAN_IP:8096 and finish the setup wizard (admin user; add libraries /data/media/movies, /data/media/tv, /data/media/music)" \
+      "In Jellyfin: ☰ → Dashboard → API Keys → + → name it 'homepage' → copy the key" \
+      "Paste it below. The dashboard uses it to show what's playing"
+    ask_secret HOMEPAGE_VAR_JELLYFIN_KEY "Jellyfin API key (from port 8096)" '^[a-f0-9]{32}$'
+  else
+    say "  Open http://$LAN_IP:8096 and finish Jellyfin's setup wizard (libraries are under /data/media)."
+  fi
   # Seerr writes its own key to settings.json on first start
   seerr_key() {
     local f="$APPDATA/seerr/settings.json" key
     if [[ -n "$RENDER_ONLY" ]]; then echo RENDERED_seerr; return; fi
     wait_file "$f" 120 || return 0
-    key=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["main"]["apiKey"])' "$f" 2>/dev/null) || return 0
+    key=$(timeout 10 python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["main"]["apiKey"])' "$f" 2>/dev/null) || return 0
     [[ $key =~ ^[A-Za-z0-9=+/]{20,}$ ]] && printf '%s\n' "$key"
     return 0
   }
@@ -789,12 +970,14 @@ if [[ $P_MEDIA ]]; then
   if [[ -n $k ]]; then pause
   else ask_secret SEERR_KEY "Seerr's own API key (Seerr → Settings → General)" '^[A-Za-z0-9=+/]{20,}$'; fi
   V[HOMEPAGE_VAR_SEERR_KEY]=${V[SEERR_KEY]}
-  V[SEERR_URL]=${V[SEERR_URL]:-http://${LAN_IP}:5055}
+  own_url SEERR_URL 5055
 fi
 
 # ---------------------------------------------------------------- 8. dashboard, automation, host units
 step "8/8  Dashboard, automation and host services"
 if [[ $P_HOME ]]; then
+  # not asked this time? keep the name the dashboard already uses
+  [[ ${V[QBT_USER]:-} ]] || V[QBT_USER]=$(sed -n 's/^QBT_USER=//p' "$STACKS/automation/.env" 2>/dev/null | tr -cd 'A-Za-z0-9._@-' || true)
   for f in "$REPO"/config/homepage/*; do
     n=$(basename "$f"); t="$STACKS/homepage/.$n.tmp"; render "$f" "$t"
     [[ $n != services.yaml ]] || sed -i "s#^\(          username:\) admin\$#\1 ${V[QBT_USER]:-admin}#" "$t"
@@ -807,23 +990,6 @@ if [[ $P_HOME ]]; then
   deploy homepage
 fi
 
-if ((${#AUTO[@]})); then
-  if [[ $P_UPD && -n $PT_JWT ]]; then
-    # the bot updates the VPN stack through Portainer, so it needs its own access token
-    if [[ -z ${V[PORTAINER_TOKEN]:-} ]] || ! (PT_JWT='' PT_TOKEN=${V[PORTAINER_TOKEN]} pt check 2>/dev/null); then
-      V[PORTAINER_TOKEN]=$(PT_PASS=${V[PORTAINER_ADMIN_PASSWORD]} pt token update-bot)
-    fi
-    V[PORTAINER_URL]=https://${DOCKER_GW}:9443
-    cp "$APPDATA/portainer/certs/cert.pem" "$APPDATA/update-bot/botdata/portainer-cert.pem"; own "$APPDATA/update-bot/botdata/portainer-cert.pem"
-  fi
-  V[APPROVER_IDS]=${V[APPROVER_IDS]:-unused}
-  write_env automation QBT_URL QBT_USER QBT_PASS SEED_WATCHER_DISCORD_WEBHOOK STORAGE_WATCHER_DISCORD_WEBHOOK \
-    WEEKLY_REPORT_DISCORD_WEBHOOK SEERR_URL SEERR_KEY UPDATE_BOT_TOKEN WATCHTOWER_URL WATCHTOWER_TOKEN APPROVER_IDS \
-    PORTAINER_URL PORTAINER_TOKEN
-  [[ $P_UPD && ! -d $STACKS/pirate ]] && mkdir -p "$STACKS/pirate"   # bot mounts it read-only
-  deploy automation
-fi
-
 install_unit() { # install_unit <file> -> /etc/systemd/system, templated
   [[ -n "$RENDER_ONLY" ]] && { render "$REPO/host/systemd/$1" "$RENDER_ONLY/etc/systemd/system/$1"; return; }
   render "$REPO/host/systemd/$1" "/etc/systemd/system/$1"; chmod 644 "/etc/systemd/system/$1"
@@ -834,17 +1000,51 @@ install_bin() { # install_bin <file> -> /usr/local/bin, root-owned 755
 }
 
 if [[ $P_UPD ]]; then
+  # Approved updates are applied by root on this machine (apt-apply.sh), not by the bot.
+  # Its tokens go where no container can read them.
+  UPDATER="$CONF_DIR/updater.env"
+  V[WATCHTOWER_URL]=http://$DOCKER_GW:8012/v1/update V[WATCHTOWER_TOKEN]=${V[WATCHTOWER_HTTP_API_TOKEN]}
+  V[PORTAINER_URL]='' V[PORTAINER_CERT]='' token=''
+  if [[ -n ${PT_JWT:-} ]]; then
+    # Earlier versions gave the bot an admin token, readable by other containers: revoke it.
+    n=$(pt revoke update-bot) || die "couldn't remove the bot's old Portainer token. Delete it yourself (Portainer → My account → Access tokens), then re-run"
+    [[ $n != 0 || -z $OLD_BOT_TOKEN ]] || warn "$OLD_TOKEN_HELP"
+    [[ $n == 0 ]] || ok "revoked $n old Portainer token(s) of the update bot"
+    pt revoke nas-updater >/dev/null || true
+    token=$(PT_PASS=${V[PORTAINER_ADMIN_PASSWORD]} pt token nas-updater) || die "couldn't create Portainer's token for updates"
+    V[PORTAINER_URL]=https://127.0.0.1:9443 V[PORTAINER_CERT]=$APPDATA/portainer/certs/cert.pem
+  fi
+  [[ ${PT_JWT:-} || -z $OLD_BOT_TOKEN ]] || warn "$OLD_TOKEN_HELP"
+  V[PORTAINER_TOKEN]=$token
+  rm -f "$UPDATER"; RETIRED=' ' write_env_file "$UPDATER" WATCHTOWER_URL WATCHTOWER_TOKEN PORTAINER_URL PORTAINER_TOKEN PORTAINER_CERT
+  rm -f "$APPDATA/update-bot/botdata/portainer-cert.pem" "$APPDATA/update-bot/portainer_stacks.py"
+  lib="$RENDER_ONLY/usr/local/lib/nas-stack"; mkdir -p "$lib"; cp "$REPO/host/lib/portainer_stacks.py" "$lib/"
+  [[ -n "$RENDER_ONLY" ]] || { chown -R root:root "$lib"; chmod 755 "$lib"; chmod 644 "$lib/portainer_stacks.py"; }
   install_bin apt-check.sh; install_bin apt-apply.sh
   for u in apt-check.service apt-check.timer apt-apply.service apt-apply.path; do install_unit $u; done
   if [[ -z "$RENDER_ONLY" ]]; then
     systemctl daemon-reload
     systemctl enable --now apt-check.timer apt-apply.path >/dev/null 2>&1
-    systemctl start apt-check.service
+    systemctl start apt-check.service || warn "the first apt check failed (journalctl -u apt-check.service); it runs again in 6 hours"
   fi
   ok "apt check (every 6h) + approval-triggered apt upgrade installed"
 fi
 
+if ((${#AUTO[@]})); then
+  V[APPROVER_IDS]=${V[APPROVER_IDS]:-unused}
+  write_env automation QBT_URL QBT_USER QBT_PASS SEED_WATCHER_DISCORD_WEBHOOK STORAGE_WATCHER_DISCORD_WEBHOOK \
+    WEEKLY_REPORT_DISCORD_WEBHOOK SEERR_URL SEERR_KEY UPDATE_BOT_TOKEN APPROVER_IDS UPDATE_CHANNEL_ID
+  for s in $keep; do   # also the ones from an earlier run: their compose definition is updated too
+    for p in "$REPO"/services/"$s"/*.{py,txt}; do
+      [[ -f $p ]] && put_script "$p" "$APPDATA/$s/$(basename "$p")" "$s"
+    done
+  done
+  deploy automation; restart_changed $keep
+fi
+
 if [[ $P_PWR ]]; then
+  # first install: this isn't a power loss
+  [[ -n "$RENDER_ONLY" || -e /etc/systemd/system/power-status.service ]] || { mkdir -p /var/lib/power-status; date -Iseconds > /var/lib/power-status/clean_shutdown; }
   install_bin power-status-check.sh
   install_unit power-status.service
   mkdir -p "${RENDER_ONLY}/etc/systemd/system/power-status.service.d"

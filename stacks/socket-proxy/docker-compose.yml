@@ -1,56 +1,49 @@
-# Filtered, read-only Docker API proxies, so read-only consumers never get the
-# raw socket (raw socket access = root on the host).
+# Filtered, read-only Docker API, so dashboards never get the raw socket (raw socket
+# access = root on the host) and never see other containers' passwords. The filter is
+# services/docker-filter/docker_filter.py; it explains what is let through.
 #
-#   socket-proxy       containers + images (GET only)  -> homepage, diun
-#   socket-proxy-logs  containers + logs   (GET only)  -> weekly-report
+#   socket-proxy       status: container list/status/stats, image info -> homepage, diun
+#   socket-proxy-logs  logs of diun only                               -> weekly-report, update-bot
 #
-# No published ports; each listens on its own internal (no-egress) network.
-#
-# Self-heal: a docker-ce upgrade recreates /var/run/docker.sock, and a running
-# container keeps the old (dead) one in its bind mount. The healthcheck pings
-# the daemon through the proxy and, on failure, stops haproxy (PID 1); the
-# restart policy then brings the container back with a fresh mount.
-x-proxy: &proxy
-  image: lscr.io/linuxserver/socket-proxy:latest
+# No published ports; each listens on its own internal network. The filter restarts itself
+# when a docker-ce upgrade replaces the socket.
+x-filter: &filter
+  init: true   # stops right away instead of after 10 seconds
+  image: python:3-alpine
   restart: unless-stopped
+  command: ["python", "-I", "-u", "/app/docker_filter.py"]
   read_only: true
-  tmpfs:
-    - /run
   cap_drop:
     - ALL
   security_opt:
     - no-new-privileges:true
-  mem_limit: 64m
+  mem_limit: 128m
   pids_limit: 100
   volumes:
     - /var/run/docker.sock:/var/run/docker.sock:ro
+    - /home/nas/appdata/docker-filter/docker_filter.py:/app/docker_filter.py:ro
   healthcheck:
-    test: ["CMD-SHELL", "wget -q -T 5 -O /dev/null http://127.0.0.1:2375/_ping || kill 1"]
+    test: ["CMD-SHELL", "wget -q -T 5 -O /dev/null http://127.0.0.1:2375/_ping"]
     interval: 30s
     timeout: 10s
-    retries: 1
+    retries: 2
     start_period: 10s
 
 services:
   socket-proxy:
-    <<: *proxy
+    <<: *filter
     container_name: socket-proxy
     environment:
-      - CONTAINERS=1
-      - IMAGES=1
-      - EVENTS=0
-      - POST=0
+      - MODE=status
     networks:
       - socket-proxy
 
   socket-proxy-logs:
-    <<: *proxy
+    <<: *filter
     container_name: socket-proxy-logs
     environment:
-      - CONTAINERS=1
-      - ALLOW_LOGS=1
-      - EVENTS=0
-      - POST=0
+      - MODE=logs
+      - LOGS_OF=diun
     networks:
       - socket-proxy-logs
 

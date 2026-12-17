@@ -34,9 +34,11 @@ def notify_discord(mount, label, pct, used_gb, total_gb):
         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
     )
     try:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=10).close()
+        return True
     except Exception as e:
-        print(f"discord notify failed: {e}", flush=True)
+        print(f"discord notify failed: {type(e).__name__}", flush=True)
+        return False
 
 
 def load_state():
@@ -50,8 +52,9 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
+    with open(STATE_FILE + ".tmp", "w") as f:
         json.dump(state, f)
+    os.replace(STATE_FILE + ".tmp", STATE_FILE)
 
 
 def main():
@@ -69,8 +72,8 @@ def main():
 
                 if pct >= ALERT_THRESHOLD and not alerted:
                     print(f"{mount} crossed {ALERT_THRESHOLD}%: {pct:.1f}%", flush=True)
-                    notify_discord(mount, label, pct, used_gb, total_gb)
-                    state[mount] = True
+                    # not sent = not alerted: try again next hour
+                    state[mount] = notify_discord(mount, label, pct, used_gb, total_gb)
                 elif pct < RESET_THRESHOLD and alerted:
                     state[mount] = False
 

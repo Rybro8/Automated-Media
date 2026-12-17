@@ -1,105 +1,115 @@
 # Homegrown automation containers. Secrets live in .env next to this file.
+#
+# All of them run as your normal user with a read-only system and no special rights, and
+# none can reach the Docker socket.
+x-helper: &helper
+  image: python:3-alpine
+  init: true   # stops right away instead of after 10 seconds
+  user: "1000:1000"
+  working_dir: /app
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 100
+  restart: unless-stopped
+
 services:
   mdstat-api:
-    image: "python:3-alpine"
-    container_name: "mdstat-api"
-    restart: "unless-stopped"
-    network_mode: "bridge"
-    working_dir: "/app"
-    command: ["python", "mdstat_api.py"]
+    <<: *helper
+    container_name: mdstat-api
+    network_mode: bridge
+    command: ["python", "-u", "mdstat_api.py"]
     ports:
-      # bound to the docker0 bridge: reachable from containers/host, not the LAN
+      # bound to the docker0 bridge: reachable from containers/host, not published on the LAN
       - "172.17.0.1:8010:8000/tcp"
     volumes:
-      - "/home/nas/appdata/mdstat-api/mdstat_api.py:/app/mdstat_api.py:ro"
-      - "/proc/mdstat:/host/mdstat:ro"
+      - /home/nas/appdata/mdstat-api/mdstat_api.py:/app/mdstat_api.py:ro
+      - /proc/mdstat:/host/mdstat:ro
   qbt-seed-watcher:
-    image: "python:3-alpine"
-    container_name: "qbt-seed-watcher"
-    restart: "unless-stopped"
-    network_mode: "bridge"
-    working_dir: "/app"
-    command: ["python", "qbt_seed_watcher.py"]
+    <<: *helper
+    container_name: qbt-seed-watcher
+    network_mode: bridge
+    command: ["python", "-u", "qbt_seed_watcher.py"]
     volumes:
-      - "/home/nas/appdata/qbt-seed-watcher/data:/data"
-      - "/home/nas/appdata/qbt-seed-watcher/qbt_seed_watcher.py:/app/qbt_seed_watcher.py:ro"
+      - /home/nas/appdata/qbt-seed-watcher/data:/data
+      - /home/nas/appdata/qbt-seed-watcher/qbt_seed_watcher.py:/app/qbt_seed_watcher.py:ro
     environment:
       QBT_URL: ${QBT_URL}
       QBT_USER: ${QBT_USER}
       QBT_PASS: ${QBT_PASS}
       DISCORD_WEBHOOK: ${SEED_WATCHER_DISCORD_WEBHOOK}
   qbt-stats-api:
-    image: "python:3-alpine"
-    container_name: "qbt-stats-api"
-    restart: "unless-stopped"
-    network_mode: "bridge"
-    working_dir: "/app"
-    command: ["python", "qbt_stats_api.py"]
+    <<: *helper
+    container_name: qbt-stats-api
+    network_mode: bridge
+    command: ["python", "-u", "qbt_stats_api.py"]
     ports:
-      # bound to the docker0 bridge: reachable from containers/host, not the LAN
+      # bound to the docker0 bridge: reachable from containers/host, not published on the LAN
       - "172.17.0.1:8011:8000/tcp"
     volumes:
-      - "/home/nas/appdata/qbt-stats-api/qbt_stats_api.py:/app/qbt_stats_api.py:ro"
+      - /home/nas/appdata/qbt-stats-api/qbt_stats_api.py:/app/qbt_stats_api.py:ro
     environment:
       QBT_URL: ${QBT_URL}
       QBT_USER: ${QBT_USER}
       QBT_PASS: ${QBT_PASS}
   storage-watcher:
-    image: "python:3-alpine"
-    container_name: "storage-watcher"
-    restart: "unless-stopped"
-    network_mode: "bridge"
-    working_dir: "/app"
-    command: ["python", "storage_watcher.py"]
+    <<: *helper
+    container_name: storage-watcher
+    network_mode: bridge
+    command: ["python", "-u", "storage_watcher.py"]
     volumes:
-      - "/home/nas/appdata/storage-watcher/data:/data"
-      - "/home/nas/appdata/storage-watcher/storage_watcher.py:/app/storage_watcher.py:ro"
-      - "/mnt/data:/mnt/data:ro"
+      - /home/nas/appdata/storage-watcher/data:/data
+      - /home/nas/appdata/storage-watcher/storage_watcher.py:/app/storage_watcher.py:ro
+      # an empty folder on the data disk: enough to measure free space, without seeing your files
+      - /mnt/data/.nas-usage:/mnt/data:ro
     environment:
       DISCORD_WEBHOOK: ${STORAGE_WATCHER_DISCORD_WEBHOOK}
   weekly-report:
-    image: "python:3-alpine"
-    container_name: "weekly-report"
-    restart: "unless-stopped"
+    <<: *helper
+    container_name: weekly-report
     networks:
       - default
       - socket-proxy-logs
-    working_dir: "/app"
-    command: ["sh", "-c", "apk add --no-cache docker-cli >/dev/null 2>&1 && python weekly_report.py"]
+    command: ["python", "-u", "weekly_report.py"]
     volumes:
-      - "/home/nas/appdata/weekly-report/data:/data"
-      - "/home/nas/appdata/weekly-report/weekly_report.py:/app/weekly_report.py:ro"
-      - "/mnt/data:/mnt/data:ro"
+      - /home/nas/appdata/weekly-report/data:/data
+      - /home/nas/appdata/weekly-report/weekly_report.py:/app/weekly_report.py:ro
+      - /mnt/data/.nas-usage:/mnt/data:ro
     environment:
-      # Reads diun logs via the logs-only proxy (~/stacks/socket-proxy).
-      DOCKER_HOST: tcp://socket-proxy-logs:2375
       DISCORD_WEBHOOK: ${WEEKLY_REPORT_DISCORD_WEBHOOK}
       SEERR_URL: ${SEERR_URL}
       SEERR_KEY: ${SEERR_KEY}
   update-bot:
-    image: "python:3-alpine"
-    container_name: "update-bot"
-    restart: "unless-stopped"
-    network_mode: "bridge"
-    working_dir: "/app"
-    command: ["sh", "-c", "apk add --no-cache docker-cli docker-cli-compose >/dev/null 2>&1 && pip install --no-cache-dir discord.py >/dev/null 2>&1 && python update_bot.py"]
+    <<: *helper
+    # requirements.txt has wheels for this Python version only; change both together
+    image: python:3.15-alpine
+    container_name: update-bot
+    networks:
+      - default
+      - socket-proxy-logs
+    # every package must match a checksum in requirements.txt, so a tampered release can't start
+    command:
+      - sh
+      - -c
+      - >-
+        pip install --quiet --no-cache-dir --disable-pip-version-check --only-binary :all:
+        --require-hashes --target /tmp/lib -r requirements.txt
+        && exec python -u update_bot.py
+    tmpfs:
+      - /tmp:exec,mode=1777,size=200m
     volumes:
-      - "/home/nas/appdata/update-bot/botdata:/data"
-      - "/home/nas/appdata/update-bot/data:/host-data"
-      - "/home/nas/appdata/update-bot/update_bot.py:/app/update_bot.py:ro"
-      - "/home/nas/appdata/update-bot/portainer_stacks.py:/app/portainer_stacks.py:ro"
-      - "/home/nas/stacks/pirate:/stacks/pirate:ro"
-      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+      - /home/nas/appdata/update-bot/botdata:/data
+      - /home/nas/appdata/update-bot/data:/host-data
+      - /home/nas/appdata/update-bot/update_bot.py:/app/update_bot.py:ro
+      - /home/nas/appdata/update-bot/requirements.txt:/app/requirements.txt:ro
     environment:
+      HOME: /tmp
+      PYTHONPATH: /tmp/lib
       BOT_TOKEN: ${UPDATE_BOT_TOKEN}
-      WATCHTOWER_URL: ${WATCHTOWER_URL}
-      WATCHTOWER_TOKEN: ${WATCHTOWER_TOKEN}
       APPROVER_IDS: ${APPROVER_IDS:?set APPROVER_IDS in .env}
-      # Set when Portainer owns the stacks: the VPN stack is then updated through it.
-      # Without them the bot runs docker compose on /stacks/pirate.
-      PT_URL: ${PORTAINER_URL:-}
-      PT_TOKEN: ${PORTAINER_TOKEN:-}
-      PT_CERT: /data/portainer-cert.pem
+      CHANNEL_ID: ${UPDATE_CHANNEL_ID:-}   # optional; default is the channel named #updates
 
 networks:
   socket-proxy-logs:

@@ -1,6 +1,9 @@
 [Unit]
 Description=Apply pending apt upgrades (triggered by approval)
 
+# requests that do nothing must not add up to a start limit that blocks real ones
+StartLimitIntervalSec=0
+
 [Service]
 Type=oneshot
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

@@ -44,9 +44,14 @@ The installer:
    the host units (apt approval, power-loss alert). Portainer's admin password is set
    before it first starts, so there's no unclaimed setup page that anyone on the LAN
    could take over (it controls the Docker socket).
+7. Tells you which apps still don't require a login. Turn those on first: Sonarr, Radarr,
+   Lidarr, Prowlarr and Bazarr can delete media and run commands.
 
-Re-run it any time to add parts or change a key. Existing values are kept unless you
-type a new one. App settings (Sonarr, Radarr, Prowlarr, Jellyfin…) stay in your app config
+Re-run it any time to add parts or change a key. Existing values, folders and choices are kept
+unless you type a new one (choices are saved in root-only `/etc/nas-stack/install.env`). Change
+keys here rather than in Portainer: a re-run puts the installer's values back. Keep the app config
+and stacks folders outside the data folder: the download apps can write to everything in there,
+so the installer refuses that. A re-run also pulls new images for the parts you pick. App settings (Sonarr, Radarr, Prowlarr, Jellyfin…) stay in your app config
 folder. Homepage and Diun files you've changed are kept, with the installer's version saved
 next to them as `.new`. Compose files and helper scripts you changed are replaced, with a
 dated `.bak-` copy next to them. `./install.sh --render-only /tmp/out` writes the templated files
@@ -63,7 +68,7 @@ stacks/          one folder per compose project (lives in ~/stacks/<name> on the
   media/         jellyfin, seerr
   pirate/        gluetun (WireGuard VPN) + qbittorrent routed through it
   homepage/      Homepage dashboard
-  socket-proxy/  two read-only Docker socket proxies (see docs/docker-socket-proxy-*)
+  socket-proxy/  two filtered, read-only Docker APIs (services/docker-filter)
   updates/       watchtower (rolling restarts, VPN stack excluded) + diun
   automation/    the homegrown Python services below + Discord update-bot
   cloudflared/   Cloudflare Tunnel
@@ -71,7 +76,7 @@ stacks/          one folder per compose project (lives in ~/stacks/<name> on the
   scrutiny/      Scrutiny S.M.A.R.T. disk health (:8081)
 services/        source for the automation containers (python:3-alpine, mounted read-only)
 config/          Homepage YAML, Diun config, Docker daemon.json
-host/            apt check/apply bot (systemd path+timer), power-status check, backup units
+host/            root-owned update scripts (systemd path+timer), power-status check, backup units
 install.sh       interactive installer (see Quick start)
 docs/            server analysis, socket-proxy change log
 ```
@@ -84,8 +89,9 @@ What the installer does, by hand:
 2. Clone this repo to `~/nas` and copy `stacks/*` to `~/stacks/` (the `automation`
    and `cloudflared` compose paths expect `~/appdata/automation` and `~/cloudflared`;
    adjust or symlink).
-3. Copy `services/<name>/*.py` to `~/appdata/<name>/` and `config/homepage/*` to
-   `~/appdata/homemanager/`, `config/diun/diun.yml` to `~/appdata/diun/`.
+3. Copy the files in `services/<name>/` to `~/appdata/<name>/` and `config/homepage/*` to
+   `~/appdata/homemanager/`, `config/diun/diun.yml` to `~/appdata/diun/`. Create an empty
+   `/mnt/data/.nas-usage` folder (two containers measure free space through it).
 4. Create the `.env` files (see [Configuration & secrets](#configuration--secrets)).
 5. Replace the host-specific placeholders (`grep -rn '<[A-Z_]*>' .`):
    | Placeholder | Meaning |
@@ -100,7 +106,12 @@ What the installer does, by hand:
    (mode `600`). It's set on first start, so the open setup page never appears on the LAN.
 7. Host units: copy `host/bin/apt-*.sh` to `/usr/local/bin/` (root-owned, 755) and the
    `apt-*` units to `/etc/systemd/system/`, set `DATA_DIR`/`OUT_DIR` and the `.path` unit to
-   your `~/appdata/update-bot/data`, then `systemctl enable --now apt-check.timer apt-apply.path`.
+   your `~/appdata/update-bot/data`. Copy `host/lib/portainer_stacks.py` to
+   `/usr/local/lib/nas-stack/` (root-owned) and create `/etc/nas-stack/updater.env`
+   (`root:root`, mode `600`) with `WATCHTOWER_URL=http://172.17.0.1:8012/v1/update` and
+   `WATCHTOWER_TOKEN=` (same value as in `updates`). If Portainer runs the stacks, add
+   `PORTAINER_URL=https://127.0.0.1:9443`, `PORTAINER_TOKEN=` and `PORTAINER_CERT=` (its
+   `certs/cert.pem`). Then `systemctl enable --now apt-check.timer apt-apply.path`.
    Copy `power-status.service`, its `power-status.service.d/`
    drop-in and `host/bin/power-status-check.sh` into place, then enable it.
    `nas-backup.service` runs `/usr/local/sbin/nas-backup.sh`, a short restic wrapper you
@@ -112,22 +123,42 @@ What the installer does, by hand:
   redeploy them there. `~/stacks/<name>` keeps a copy of what was deployed. If you changed a
   stack in Portainer, re-running the installer asks before replacing it. Without Portainer
   the installer uses plain `docker compose`.
-- **Updates only on approval:** Watchtower has no schedule. The Discord update-bot
-  asks first, waits for container updates to finish, and only then lets the
-  apt check/apply units run. That way a docker-ce upgrade never restarts dockerd
-  mid-update. Watchtower restarts containers one at a time, and the VPN stack
-  is excluded from it.
-- **No raw Docker socket for read-only consumers:** Homepage, Diun and the
-  weekly report go through read-only socket proxies. Only tools that must change
-  containers (watchtower, update-bot, portainer) mount the real socket.
-- **Internal APIs stay off the LAN:** the RAID-status and torrent-stats APIs (8010, 8011)
-  and Watchtower's update API (8012) listen only on the Docker bridge (`172.17.0.1`).
-  The dashboard and bot can reach them; other machines on your network can't.
+- **Updates only on approval:** nothing updates itself. The Discord bot asks; when you press
+  Approve it writes a request file and `apt-apply.sh`, run by root on the NAS, does the rest
+  in a fixed order: Watchtower updates the containers one at a time, then Watchtower itself
+  and the VPN stack are redeployed, then `apt-get upgrade`. That way a docker-ce upgrade never restarts dockerd mid-update.
+- **The bot has no power of its own:** no Docker socket, no Portainer or Watchtower token.
+  Whoever takes it over can only ask for the pending updates to be installed. The tokens are
+  in root-only `/etc/nas-stack/updater.env`, and its Python packages must match the checksums
+  in `services/update-bot/requirements.txt`.
+- **Dashboards can't read other apps' secrets:** a read-only Docker socket still shows every container's
+  passwords. Homepage, Diun, the weekly report and the bot go through a small filter
+  (`services/docker-filter`) that answers a few questions and leaves the rest out. Homepage
+  does hold the API keys you give it for its widgets, so a bad Homepage image could use those.
+- **Any image might turn bad one day:** most containers get only the rights they need and can't
+  gain more (Gluetun, Portainer and Scrutiny need more), the helper scripts run as a normal user
+  with a read-only system, and qBittorrent can't send packets around the VPN.
+- **Everything follows `latest`, nothing updates unasked:** Diun reports new images, you read
+  the release notes, and only then press Approve. Take extra care with Portainer, Watchtower,
+  Scrutiny and Python (the Docker filter runs on it): those containers could take over the host.
+  Approve installs everything that's pending, and re-running the installer also pulls new images.
+  **Going back isn't always possible:** Portainer, for example, upgrades its database and then
+  refuses to start on an older version. Back up `~/appdata` before big updates.
+- **Internal APIs aren't published on the LAN:** the RAID-status and torrent-stats APIs (8010,
+  8011) and Watchtower's update API (8012) listen only on the Docker bridge (`172.17.0.1`).
+  Every container can reach them, and so could someone on the same network segment who adds a
+  route through the NAS. The first two show no secrets; Watchtower's needs its token.
+- **FlareSolverr isn't published:** it's a browser without a login. Prowlarr uses
+  `http://flaresolverr:8191`.
 - **Scrutiny has no login:** anyone on the same network as the NAS can open port 8081 and
   see disk models, serial numbers and health. That's accepted here for a trusted home
-  network. Keep guests and untrusted devices on a guest network that can't reach the NAS,
-  and don't forward the port or add it to the Cloudflare Tunnel. The container also has
-  direct access to the disks.
+  network. Keep guests and untrusted devices on a network that can't reach the NAS,
+  and don't forward the port or add it to the Cloudflare Tunnel. Separately from that page:
+  the container has raw access to the disks, so a bad Scrutiny image could take over the
+  host or wipe the disks.
+- **RAID isn't a backup:** Sonarr, Radarr, Lidarr, Bazarr, qBittorrent and Jellyfin can delete
+  media, so a bad image could too. Keep a copy of what you can't replace somewhere these
+  containers can't reach.
 - **Root never writes through links in user-owned folders:** `apt-check.sh` and
   `apt-apply.sh` run as root but report into the bot's folder. They create files with
   `O_NOFOLLOW`/`O_EXCL` through a directory handle, so a planted symlink can't redirect
@@ -156,10 +187,10 @@ docker compose up -d
 
 | Stack | What goes in `.env` |
 |---|---|
-| `automation` | qBittorrent login, Seerr API key, Discord bot token + webhooks, Watchtower API token, approver Discord user IDs |
+| `automation` | qBittorrent login, Seerr API key, Discord bot token + webhooks, approver Discord user IDs |
 | `homepage` | API keys for the dashboard widgets (Jellyfin, Seerr, *arr apps, qBittorrent) |
 | `pirate` | your VPN provider's WireGuard private key and address |
-| `updates` | Watchtower HTTP API token (same value as in `automation`), Diun Discord webhook |
+| `updates` | Watchtower HTTP API token (also in `/etc/nas-stack/updater.env`), Diun Discord webhook |
 | `cloudflared` | your Cloudflare Tunnel token |
 
 Most of these values come from the apps themselves on first start. Each *arr app
