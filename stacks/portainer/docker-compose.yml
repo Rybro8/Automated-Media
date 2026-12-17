@@ -1,0 +1,33 @@
+# Portainer CE: Docker management UI (https://<NAS_LAN_IP>:9443).
+# Manage the other stacks from their on-disk compose files (~/stacks/<name>);
+# Portainer shows them as "limited" external stacks, which is intended: the
+# repo stays the source of truth (see README, Design choices).
+#
+# Needs the real Docker socket (it changes containers), like watchtower/update-bot,
+# so whoever owns its admin account effectively has root on this box.
+# The admin password is set before first start (admin_password, next to this file,
+# mode 600, written by install.sh), so the unauthenticated "create the first
+# admin user" page is never offered on the network. Portainer only reads the
+# file on first start; once the admin exists, install.sh replaces its contents
+# with a random placeholder (compose needs the file on every `up`). Change the
+# password in Portainer's UI after that. Don't delete the file.
+# Port 8000 (Edge agent tunnel) is deliberately not published: no Edge agents here.
+services:
+  portainer:
+    image: portainer/portainer-ce:lts
+    container_name: portainer
+    command: --admin-password-file /run/secrets/portainer_admin
+    secrets:
+      - portainer_admin
+    ports:
+      - "9443:9443"   # HTTPS web UI (self-signed certificate)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /home/nas/appdata/portainer:/data
+    environment:
+      - TZ=America/New_York
+    restart: unless-stopped
+
+secrets:
+  portainer_admin:
+    file: ./admin_password   # plain-text password; install.sh writes it (mode 600). Never commit.

@@ -36,9 +36,13 @@ The installer:
    Discord bot token and your user ID, Cloudflare Tunnel token. Input is checked as you go.
 5. Starts the apps, then **reads the API keys Sonarr/Radarr/Lidarr/Prowlarr/Bazarr
    generate on first start**, and walks you through the ones that need a click
-   (Jellyfin, Seerr, your qBittorrent login).
+   (Jellyfin, Seerr). You pick the qBittorrent username and password and the installer
+   writes them into qBittorrent's config (stored hashed, as qBittorrent does), then checks
+   that you can log in with them. You don't need the temporary password from the logs.
 6. Writes every `.env` (mode `600`), starts the dashboard and automation, and installs
-   the host units (apt approval, power-loss alert).
+   the host units (apt approval, power-loss alert). Portainer's admin password is set
+   before it first starts, so there's no unclaimed setup page that anyone on the LAN
+   could take over (it controls the Docker socket).
 
 Re-run it any time to add parts or change a key. Existing values are kept unless you
 type a new one. `./install.sh --render-only /tmp/out` writes the templated files
@@ -59,6 +63,7 @@ stacks/          one folder per compose project (lives in ~/stacks/<name> on the
   updates/       watchtower (rolling restarts, VPN stack excluded) + diun
   automation/    the homegrown Python services below + Discord update-bot
   cloudflared/   Cloudflare Tunnel
+  portainer/     Portainer CE (Docker web UI, https :9443; admin password pre-set)
 services/        source for the automation containers (python:3-alpine, mounted read-only)
 config/          Homepage YAML, Diun config, Docker daemon.json
 host/            apt check/apply bot (systemd path+timer), power-status check, backup units
@@ -85,7 +90,9 @@ What the installer does, by hand:
    | `<ROUTER_IP>` | LAN gateway |
    | `jellyfin.example.com` | your public Jellyfin hostname (Cloudflare Tunnel) |
 6. Bring stacks up in order: `socket-proxy`, `pirate`, `arr`, `media`, `homepage`,
-   `automation`, `updates`, `cloudflared` (`docker compose up -d` in each).
+   `automation`, `updates`, `cloudflared`, `portainer` (`docker compose up -d` in each).
+   Before starting `portainer`, put its admin password in `~/stacks/portainer/admin_password`
+   (mode `600`). It's set on first start, so the open setup page never appears on the LAN.
 7. Host units: copy `host/bin/apt-*.sh` to `/usr/local/bin/` (root-owned, 755) and the
    `apt-*` units to `/etc/systemd/system/`, set `DATA_DIR`/`OUT_DIR` and the `.path` unit to
    your `~/appdata/update-bot/data`, then `systemctl enable --now apt-check.timer apt-apply.path`.

@@ -50,7 +50,7 @@ yesno() {
 declare -A V=()   # every collected value, keyed by .env variable name
 
 # ask KEY "prompt" [default]          visible input
-# ask_secret KEY "prompt" [regex]     hidden input; keeps the current value on Enter
+# ask_secret KEY "prompt" [regex] [nospace]   hidden input; keeps the current value on Enter
 ask() {
   local key=$1 prompt=$2 def=${V[$1]:-${3:-}} a
   if [[ -n "$RENDER_ONLY" ]]; then V[$key]=$def; return; fi
@@ -58,11 +58,15 @@ ask() {
   V[$key]=${a:-$def}
 }
 ask_secret() {
-  local key=$1 prompt=$2 re=${3:-} cur=${V[$1]:-} a
+  local key=$1 prompt=$2 re=${3:-} nospace=${4:-} cur=${V[$1]:-} a
   if [[ -n "$RENDER_ONLY" ]]; then V[$key]=${cur:-RENDERED_${key}}; return; fi
   while true; do
     read -rsp "  $prompt${cur:+ ${D}[Enter = keep current]${N}}: " a </dev/tty; echo
-    a=${a:-$cur}; a=${a//[[:space:]]/}
+    a=${a:-$cur}
+    # tokens are pasted, so stray spaces are stripped; a password is refused instead,
+    # since silently dropping its spaces would make the real login differ from what you typed
+    if [[ -n $nospace && $a =~ [[:space:]] ]]; then warn "no spaces in this password, please"; continue; fi
+    a=${a//[[:space:]]/}
     if [[ -z $a ]]; then warn "required. Paste it, or Ctrl+C to stop and come back later"; continue; fi
     if [[ -n $re && ! $a =~ $re ]]; then warn "that doesn't look right. Check the steps above and try again"; continue; fi
     V[$key]=$a; return
@@ -143,6 +147,7 @@ yesno "Media server: Jellyfin + Seerr (requests)?" y && P_MEDIA=1 || P_MEDIA=
 yesno "Media management: Sonarr, Radarr, Lidarr, Bazarr, Prowlarr, FlareSolverr?" y && P_ARR=1 || P_ARR=
 yesno "Torrenting through a VPN: Gluetun (WireGuard) + qBittorrent?" y && P_VPN=1 || P_VPN=
 yesno "Homepage dashboard?" y && P_HOME=1 || P_HOME=
+yesno "Portainer (web UI to manage containers)?" y && P_PORT=1 || P_PORT=
 yesno "Update control: Watchtower + Diun + Discord approval bot + apt approval units?" y && P_UPD=1 || P_UPD=
 yesno "Storage/RAID monitors: mdstat-api + storage-watcher (Discord alerts)?" y && P_MON=1 || P_MON=
 P_WEEKLY=; if [[ $P_MEDIA ]] && yesno "Weekly Discord report (storage, updates, Seerr requests)?" y; then P_WEEKLY=1; fi
@@ -305,6 +310,7 @@ render_stack socket-proxy
 [[ $P_HOME ]]  && { render_stack homepage; mkdir -p "$APPDATA/homemanager-images"; }
 [[ $P_UPD ]]   && { render_stack updates; mkdir -p "$APPDATA/diun/data"; render "$REPO/config/diun/diun.yml" "$APPDATA/diun/diun.yml"; }
 [[ $P_CF ]]    && render_stack cloudflared
+[[ $P_PORT ]]  && { render_stack portainer; mkdir -p "$APPDATA/portainer"; }
 AUTO=()
 [[ $P_MON ]]    && { [[ $MDSTAT_SKIP ]] || AUTO+=(mdstat-api); AUTO+=(storage-watcher); }
 [[ $P_WEEKLY ]] && AUTO+=(weekly-report)
@@ -391,6 +397,44 @@ if [[ $P_CF ]]; then
   ask_secret TUNNEL_TOKEN "Tunnel token" '^eyJ[A-Za-z0-9_=-]+$'
 fi
 
+# write_secret_file <path> <content>: mode 600, owned by the user, never written through a link
+write_secret_file() {
+  local f=$1 dir tmpf; dir=$(dirname "$f")
+  [[ -L $f || -L $dir ]] && die "$f (or its folder) is a symlink; refusing to write a secret through it"
+  tmpf=$(mktemp "$dir/.$(basename "$f").XXXXXX")   # created 600 with O_EXCL
+  printf '%s' "$2" > "$tmpf"; chmod 600 "$tmpf"; own "$tmpf"
+  mv -fT "$tmpf" "$f"
+}
+
+# Portainer's admin password is set before its first start, so its open
+# "create the first admin" page (which controls the Docker socket) is never on the LAN.
+# Once Portainer has its database it ignores the file, so the installer then swaps the
+# real password for a random placeholder (compose still needs the file to exist).
+PORTAINER_PW_FILE="$STACKS/portainer/admin_password"
+PORTAINER_DB="$APPDATA/portainer/portainer.db"
+if [[ $P_PORT && -z "$RENDER_ONLY" ]] && docker inspect portainer >/dev/null 2>&1; then
+  proj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' portainer 2>/dev/null || true)
+  [[ $proj == "<no value>" ]] && proj=
+  if [[ $proj != portainer ]]; then
+    how=${proj:+compose project \'$proj\'}; how=${how:-docker run or Portainer itself}
+    warn "a 'portainer' container already exists (from $how); leaving it alone and skipping Portainer"
+    say "  To move it to this repo's stack: find its data (docker inspect portainer → Mounts), copy it to"
+    say "  $APPDATA/portainer, run 'docker rm -f portainer', then re-run the installer."
+    P_PORT=
+  fi
+fi
+if [[ $P_PORT ]]; then
+  if [[ -e $PORTAINER_DB ]]; then
+    write_secret_file "$PORTAINER_PW_FILE" "$(openssl rand -hex 24)"
+    ok "Portainer is already set up: your existing admin password stays (change it in Portainer: top right → My account)"
+  else
+    say "  Choose the password for Portainer's 'admin' user (12+ characters, no spaces)."
+    ask_secret PORTAINER_ADMIN_PASSWORD "Portainer admin password" '^.{12,}$' nospace
+    write_secret_file "$PORTAINER_PW_FILE" "${V[PORTAINER_ADMIN_PASSWORD]}"
+    unset 'V[PORTAINER_ADMIN_PASSWORD]'
+  fi
+fi
+
 # phase-1 .env files (the apps themselves don't need keys yet)
 [[ $P_VPN ]] && write_env pirate WIREGUARD_PRIVATE_KEY WIREGUARD_ADDRESSES
 [[ $P_UPD ]] && write_env updates WATCHTOWER_HTTP_API_TOKEN DIUN_DISCORD_WEBHOOK
@@ -429,16 +473,156 @@ if [[ $P_ARR ]]; then
   [[ -n ${V[HOMEPAGE_VAR_BAZARR_KEY]:-} ]] || { guide "Bazarr API key" "Open http://$LAN_IP:6767" "Settings → General → Security → API Key → copy"; ask_secret HOMEPAGE_VAR_BAZARR_KEY "Bazarr API key" '^[a-f0-9]{32}$'; }
 fi
 
+# qBittorrent's temporary WebUI password changes every time the container starts
+# (a re-run's `compose up` recreating it, a gluetun restart, a reboot), so the one
+# read from the logs was often stale. Instead the installer writes the login you
+# choose straight into qBittorrent.conf, as the PBKDF2 hash qBittorrent stores itself.
+QBT_CONF="$APPDATA/qbittorrent/qBittorrent/qBittorrent.conf"
+# qbt_set_login <user> <pass>   (qBittorrent is stopped while its config is edited)
+#   0 = set and confirmed by logging in   1 = config not changed   2 = config changed, login not confirmed
+qbt_set_login() {
+  wait_file "$QBT_CONF" 180 || { warn "qBittorrent hasn't written $QBT_CONF yet (is the VPN up? docker logs gluetun)"; return 1; }
+  docker stop qbittorrent >/dev/null || return 1
+  if ! QBT_USER=$1 QBT_PASS=$2 python3 - "$QBT_CONF" <<'PY'
+import base64, hashlib, os, stat, sys
+
+# The qBittorrent folder is writable by the (internet-facing) container and this
+# runs as root: never follow a link planted there. Read through O_NOFOLLOW, write a
+# new file next to it and rename it over the old one (the rename replaces a link
+# itself, never its target).
+d, name = os.path.split(sys.argv[1])
+try:
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+except OSError as e:
+    sys.exit("  ! not editing %s: %s (a symlink there is refused on purpose)" % (sys.argv[1], e.strerror))
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode):
+    sys.exit("qBittorrent.conf is not a regular file; not touching it")
+with os.fdopen(fd, encoding="utf-8") as f:
+    lines = f.read().splitlines()
+
+def setkeys(section, values, replace_only=None, add_missing=True, drop=()):
+    """Set key=value pairs in [section]. With replace_only, an existing key is only
+    changed while it still holds one of the listed (default) values."""
+    s = next((i for i, l in enumerate(lines) if l.strip() == "[%s]" % section), None)
+    if s is None:
+        if not add_missing:
+            return
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[%s]" % section); s = len(lines) - 1
+    e = next((i for i in range(s + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+    body = [l for l in lines[s + 1:e] if l.strip()]
+    cur = dict(l.split("=", 1) for l in body if "=" in l)
+    todo = {}
+    for k, v in values.items():
+        if k not in cur:
+            if add_missing:
+                todo[k] = v
+        elif replace_only is None or cur[k] in replace_only[k]:
+            todo[k] = v
+    body = [l for l in body if l.split("=", 1)[0] not in todo and l.split("=", 1)[0] not in drop]
+    lines[s + 1:e] = body + ["%s=%s" % kv for kv in todo.items()] + ([""] if e < len(lines) else [])
+
+salt = os.urandom(16)
+key = hashlib.pbkdf2_hmac("sha512", os.environ["QBT_PASS"].encode(), salt, 100000, 64)
+login = {"Username": os.environ["QBT_USER"],
+         "Password_PBKDF2": '"@ByteArray(%s:%s)"' % (base64.b64encode(salt).decode(), base64.b64encode(key).decode())}
+legacy = tuple("WebUI\\" + k for k in ("Username", "Password_PBKDF2", "Password_ha1"))
+if any(l.strip() == "[WebUI]" for l in lines):
+    # qBittorrent 5.x (config migrated): [WebUI] Username= / Password_PBKDF2=. Old
+    # [Preferences] WebUI\... copies are ignored there, so drop them to avoid confusion.
+    setkeys("WebUI", login)
+    setkeys("Preferences", {}, add_missing=False, drop=legacy)
+else:
+    # qBittorrent 4.x (or not migrated yet; 5.x moves these on its next start)
+    setkeys("Preferences", {"WebUI\\" + k: v for k, v in login.items()}, drop=legacy[2:])
+# Save paths: linuxserver's defaults (/downloads/...) aren't mounted here. qBittorrent
+# 4.4+ reads [BitTorrent] Session\...; older ones [Preferences] Downloads\... .
+# Only defaults are changed, so a path you picked yourself is kept.
+dl, inc = "/data/downloads/", "/data/downloads/incomplete/"
+setkeys("BitTorrent", {"Session\\DefaultSavePath": dl, "Session\\TempPath": inc},
+        replace_only={"Session\\DefaultSavePath": {"/downloads/", "/downloads"},
+                      "Session\\TempPath": {"/downloads/incomplete/", "/downloads/incomplete"}})
+setkeys("Preferences", {"Downloads\\SavePath": dl, "Downloads\\TempPath": inc}, add_missing=False,
+        replace_only={"Downloads\\SavePath": {"/downloads/", "/downloads"},
+                      "Downloads\\TempPath": {"/downloads/incomplete/", "/downloads/incomplete"}})
+
+tmp = ".%s.installer-tmp" % name
+try:
+    os.unlink(tmp, dir_fd=dfd)
+except FileNotFoundError:
+    pass
+wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+with os.fdopen(wfd, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+    f.flush()
+    os.fchown(f.fileno(), st.st_uid, st.st_gid)
+    os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+    os.fsync(f.fileno())
+os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+PY
+  then docker start qbittorrent >/dev/null; return 1; fi
+  docker start qbittorrent >/dev/null || return 2
+  # Confirm by logging in through the API (password on stdin, not in the process list).
+  # Retry only while it isn't answering yet: every "Fails." counts toward qBittorrent's
+  # 5-strikes IP ban, so stop at the first one.
+  # qBittorrent 5.x: 204 = ok, 401 = wrong login, 403 = IP banned. Older: 200 with "Ok." / "Fails.".
+  local i out code body
+  for ((i=0; i<40; i++)); do
+    out=$(printf '%s' "$2" | curl -s --max-time 5 -w '\n%{http_code}' --data-urlencode "username=$1" --data-urlencode "password@-" \
+          "http://$LAN_IP:8080/api/v2/auth/login" || true)
+    code=${out##*$'\n'}; body=${out%$'\n'*}
+    case $code:$body in
+      204:*|200:Ok.)  return 0 ;;
+      401:*|200:Fails.) warn "qBittorrent rejected the new login"; return 2 ;;
+      403:*)          warn "qBittorrent has blocked this IP after failed logins ('docker restart qbittorrent' clears it)"; return 2 ;;
+    esac
+    sleep 3   # 000 = not answering yet (VPN still connecting)
+  done
+  warn "qBittorrent's web page didn't answer within 2 minutes (VPN still connecting? docker logs gluetun)"; return 2
+}
+qbt_temp_pass() { # temporary password from the *current* container start only, waiting up to ~90s
+  local since i p
+  since=$(docker inspect -f '{{.State.StartedAt}}' qbittorrent 2>/dev/null) || return 0
+  for ((i=0; i<30; i++)); do
+    p=$(docker logs --since "$since" qbittorrent 2>&1 | sed -n 's/.*temporary password is provided for this session: *//p' | tail -1 | tr -d '\r[:space:]')
+    [[ -n $p ]] && { printf '%s' "$p"; return 0; }
+    sleep 3
+  done
+}
+
 if [[ $P_VPN ]]; then
-  tmp=""; [[ -z "$RENDER_ONLY" ]] && { sleep 5; tmp=$(docker logs qbittorrent 2>&1 | sed -n 's/.*temporary password is provided for this session: *//p' | tail -1); }
-  guide "qBittorrent login (you choose it)" \
-    "Open http://$LAN_IP:8080 (it can take a minute while the VPN connects)" \
-    "Log in as 'admin'${tmp:+ with the temporary password: $tmp}${tmp:- (temporary password: run 'docker logs qbittorrent')}" \
-    "Tools → Options → WebUI → Authentication: set your own username and password → Save" \
-    "While there, Downloads → Default Save Path: /data/downloads"
-  pause
-  ask QBT_USER "qBittorrent username" admin
-  ask_secret QBT_PASS "qBittorrent password"
+  say "  Choose qBittorrent's web login. The installer sets it for you (no temporary password)."
+  ask_req QBT_USER "qBittorrent username" '^[A-Za-z0-9._@-]+$' admin admin
+  ask_secret QBT_PASS "qBittorrent password (6+ characters, no spaces)" '^.{6,}$' nospace
+  rc=0
+  if [[ -n "$RENDER_ONLY" ]]; then
+    ok "(render-only) would write the qBittorrent login into qBittorrent.conf"
+  else
+    qbt_set_login "${V[QBT_USER]}" "${V[QBT_PASS]}" || rc=$?
+  fi
+  case $rc in
+    0) [[ -n "$RENDER_ONLY" ]] || ok "qBittorrent login set and checked: http://$LAN_IP:8080 as ${V[QBT_USER]} (downloads go to /data/downloads)" ;;
+    2) warn "The login is saved in qBittorrent's config but couldn't be confirmed yet."
+       guide "qBittorrent login" \
+         "Open http://$LAN_IP:8080 (give the VPN a minute)" \
+         "Log in as '${V[QBT_USER]}' with the password you just chose. There's no temporary password any more" \
+         "Blocked after wrong tries? 'docker restart qbittorrent' clears it" \
+         "Still rejected? Re-run the installer; it rewrites the login"
+       pause ;;
+    *) warn "Couldn't set the qBittorrent login automatically. Set it by hand:"
+       tmp=$(qbt_temp_pass)
+       guide "qBittorrent login (you choose it)" \
+         "Open http://$LAN_IP:8080 (it can take a minute while the VPN connects)" \
+         "Log in as 'admin'${tmp:+ with the temporary password: $tmp}${tmp:- (no temporary password since this start, so one is probably already set; check with 'docker logs qbittorrent')}" \
+         "The temporary password changes whenever the container restarts. If it's rejected, run 'docker logs qbittorrent' for the newest one" \
+         "5 wrong tries block your IP for a while; 'docker restart qbittorrent' clears it (and prints a new temporary password)" \
+         "Tools → Options → WebUI → Authentication: set username '${V[QBT_USER]}' and the password you just typed → Save" \
+         "While there, Downloads → Default Save Path: /data/downloads"
+       pause ;;
+  esac
   V[HOMEPAGE_VAR_QBITTORRENT_PASSWORD]=${V[QBT_PASS]}
   V[QBT_URL]=${V[QBT_URL]:-http://${LAN_IP}:8080}
 fi
@@ -510,13 +694,36 @@ if [[ $P_PWR ]]; then
   ok "power-loss alert installed (webhook in /etc/power-status.env, root-only)"
 fi
 
+if [[ $P_PORT ]]; then
+  compose_up portainer
+  if [[ -z "$RENDER_ONLY" ]]; then
+    # 204 = an admin exists. From then on Portainer never reads the file again,
+    # so don't leave the real password lying on disk (or in backups of ~/stacks).
+    for ((i=0; i<20; i++)); do
+      [[ $(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:9443/api/users/admin/check || true) == 204 ]] && break
+      sleep 3
+    done
+    if ((i < 20)); then
+      write_secret_file "$PORTAINER_PW_FILE" "$(openssl rand -hex 24)"
+      ok "Portainer admin ready; the plain-text password was replaced in $PORTAINER_PW_FILE"
+    else
+      warn "couldn't confirm Portainer's admin yet; $PORTAINER_PW_FILE still holds the password (re-run the installer later to clear it)"
+    fi
+  fi
+  guide "Portainer first login" \
+    "Open https://$LAN_IP:9443 and accept the self-signed certificate warning" \
+    "Log in as 'admin' with your Portainer password → 'Get Started' (the local Docker environment)" \
+    "Your stacks show as 'Limited' (created outside Portainer). That's expected: edit ~/stacks/<name>/docker-compose.yml, not Portainer's editor"
+fi
+
 # ---------------------------------------------------------------- done
-url() { printf '  %-14s http://%s:%s\n' "$1" "$LAN_IP" "$2"; }
+url() { printf '  %-14s %s://%s:%s\n' "$1" "${3:-http}" "$LAN_IP" "$2"; }
 step "Done"
 [[ $P_HOME ]]  && url Homepage 3000
 [[ $P_MEDIA ]] && { url Jellyfin 8096; url Seerr 5055; }
 [[ $P_ARR ]]   && { url Sonarr 8989; url Radarr 7878; url Lidarr 8686; url Bazarr 6767; url Prowlarr 9696; }
 [[ $P_VPN ]]   && url qBittorrent 8080
+[[ $P_PORT ]]  && url Portainer 9443 https
 say ""; say "  Next steps:"
 if [[ $P_ARR ]]; then
   say "  • In Prowlarr add your indexers, then Settings → Apps → add Sonarr/Radarr/Lidarr (each app's key: Settings → General)"
