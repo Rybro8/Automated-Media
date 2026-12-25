@@ -54,8 +54,8 @@ unless you type a new one (choices are saved in root-only `/etc/nas-stack/instal
 keys here rather than in Portainer: a re-run puts the installer's values back. Keep the app config
 and stacks folders outside the data folder: the download apps can write to everything in there,
 so the installer refuses that. A re-run also pulls new images for the parts you pick. App settings (Sonarr, Radarr, Prowlarr, Jellyfin…) stay in your app config
-folder. Homepage and Diun files you've changed are kept, with the installer's version saved
-next to them as `.new`. Compose files and helper scripts you changed are replaced, with a
+folder. The dashboard only shows the services you picked. Homepage and Diun files you've changed are kept, with the installer's version saved
+next to them as `.new`; the only thing removed from them is the installer's own dashboard entries for services you no longer pick. Compose files and helper scripts you changed are replaced, with a
 dated `.bak-` copy next to them. `./install.sh --render-only /tmp/out` writes the templated files
 without touching Docker or the system, so you can check what it would do first.
 

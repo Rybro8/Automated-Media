@@ -187,6 +187,18 @@ mkown() { # mkown <dir>...   make folders for your user; what's already inside i
   for d in "$@"; do mkdir -p "$d"; [[ -n "$RENDER_ONLY" ]] || chown -h "$PUID:$PGID" "$d"; done
 }
 
+# as_apps <command>...: run it with only your user and group id, the way the apps get at the media
+as_apps() { (cd / && setpriv --reuid "$PUID" --regid "$PGID" --clear-groups -- "$@"); }
+# mkdata <dir>: a folder on the data disk. A network share (NFS) can refuse to change the owner, even
+# for root, because the NAS decides that. That's fine as long as the apps can write there.
+mkdata() {
+  local t
+  mkdir -p "$1" 2>/dev/null || as_apps mkdir -p "$1" || die "couldn't create $1 (message above). If it's on a NAS, check that the share allows writing"
+  chown -h "$PUID:$PGID" "$1" 2>/dev/null && return 0
+  if t=$(as_apps mktemp -d "$1/.nas-stack-test.XXXXXX" 2>/dev/null) && as_apps rmdir "$t"; then return 0; fi
+  die "your user (uid $PUID) can't write to $1, and its owner can't be changed. If it's on a NAS, set the share's NFS squash option to map all users to admin, then re-run"
+}
+
 # pull_image <image>: registries sometimes refuse downloads for a moment (rate limits), so keep trying
 # for about 5 minutes. With a version already here, that one is used after half a minute instead.
 pull_image() {
@@ -634,7 +646,7 @@ if [[ -z "$RENDER_ONLY" ]]; then
   # the apps can rename things in here; a link would send root, or Jellyfin, somewhere else
   for d in media media/movies media/tv media/music downloads .nas-usage; do
     [[ ! -L $DATA_DIR/$d ]] || die "$DATA_DIR/$d is a symlink. Use the real folder as data folder, or replace the link with a real folder"
-    mkown "$DATA_DIR/$d"
+    mkdata "$DATA_DIR/$d"
   done
 fi
 # a container of the same name from somewhere else would stop the install halfway
@@ -1053,9 +1065,34 @@ step "8/8  Dashboard, automation and host services"
 if [[ $P_HOME ]]; then
   # not asked this time? keep the name the dashboard already uses
   [[ ${V[QBT_USER]:-} ]] || V[QBT_USER]=$(sed -n 's/^QBT_USER=//p' "$STACKS/automation/.env" 2>/dev/null | tr -cd 'A-Za-z0-9._@-' || true)
+  # only the services you picked go on the dashboard
+  hide=(); cockpit=
+  [[ $P_MEDIA ]] || hide+=(Jellyfin Seerr)
+  [[ $P_ARR ]]   || hide+=(Sonarr Radarr Lidarr Bazarr Prowlarr FlareSolverr)
+  [[ $P_VPN ]]   || hide+=(qBittorrent Gluetun)
+  [[ $P_QBTX ]]  || hide+=("Torrent Breakdown")
+  [[ $P_PORT ]]  || hide+=(Portainer)
+  [[ $P_SCRUT ]] || hide+=(Scrutiny)
+  [[ $P_MON && -z $MDSTAT_SKIP ]] || hide+=("RAID Status")
+  [[ ${V[TS_IP]:-} ]] || hide+=("Remote (Tailscale)")
+  # Cockpit isn't installed by this script, but shown if you have it
+  [[ -z "$RENDER_ONLY" ]] && systemctl cat cockpit.socket >/dev/null 2>&1 && cockpit=1
+  [[ $cockpit ]] || hide+=(Cockpit)
   for f in "$REPO"/config/homepage/*; do
     n=$(basename "$f"); t="$STACKS/homepage/.$n.tmp"; render "$f" "$t"
-    [[ $n != services.yaml ]] || sed -i "s#^\(          username:\) admin\$#\1 ${V[QBT_USER]:-admin}#" "$t"
+    if [[ $n == services.yaml ]]; then
+      sed -i "s#^\(          username:\) admin\$#\1 ${V[QBT_USER]:-admin}#" "$t"
+      [[ $cockpit ]] || sed -i '\#^        href: .*:9090/storage$#d' "$t"   # RAID Status links to Cockpit
+      python3 -I "$REPO/host/lib/dashboard_services.py" drop "$t" ${hide[@]+"${hide[@]}"} > "$t.2"; mv "$t.2" "$t"
+      # a file you customised is kept, minus the installer's own entries for services you no longer pick
+      mine="$APPDATA/homemanager/$n" last="$STACKS/homepage/.installed/$n"
+      if [[ -f $mine && ! -L $mine && -f $last ]] && ! cmp -s "$mine" "$last"; then
+        if python3 -I "$REPO/host/lib/dashboard_services.py" prune "$mine" "$last" "$t" > "$t.2" && ! cmp -s <(sed -e '$a\' "$mine") "$t.2"; then
+          backup "$mine"; put_file "$t.2" "$mine"; say "  took services you didn't pick off your dashboard"
+        fi
+        rm -f "$t.2"
+      fi
+    fi
     put_config "$t" "$APPDATA/homemanager/$n" "$STACKS/homepage/.installed/$n"
   done
   own "$STACKS/homepage/.installed"
