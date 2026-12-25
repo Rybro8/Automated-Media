@@ -12,6 +12,9 @@ QBT_PASS = os.environ["QBT_PASS"]
 DOWNLOADING_STATES = {"downloading", "metaDL", "stalledDL", "checkingDL", "forcedDL", "queuedDL", "allocating"}
 SEEDING_STATES = {"uploading", "stalledUP", "checkingUP", "forcedUP", "queuedUP"}
 PAUSED_STATES = {"pausedDL", "pausedUP", "stoppedDL", "stoppedUP"}   # qBittorrent 5 says "stopped"
+# the names Radarr, Sonarr and Lidarr use by default count too
+CATEGORIES = {"movies": "movies", "radarr": "movies", "tv": "tv", "tv-sonarr": "tv", "sonarr": "tv",
+              "music": "music", "lidarr": "music"}
 ERROR_STATES = {"error", "missingFiles", "unknown"}
 
 
@@ -57,7 +60,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 else:
                     counts["other"] += 1
 
-                cat = t.get("category", "")
+                cat = CATEGORIES.get(t.get("category", "").lower())
                 if cat in categories:
                     categories[cat] += 1
 
