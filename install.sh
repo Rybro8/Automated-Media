@@ -187,9 +187,32 @@ mkown() { # mkown <dir>...   make folders for your user; what's already inside i
   for d in "$@"; do mkdir -p "$d"; [[ -n "$RENDER_ONLY" ]] || chown -h "$PUID:$PGID" "$d"; done
 }
 
+# pull_image <image>: registries sometimes refuse downloads for a moment (rate limits), so keep trying
+# for about 5 minutes. With a version already here, that one is used after half a minute instead.
+pull_image() {
+  local try err delay=5 max=9
+  docker image inspect "$1" >/dev/null 2>&1 && max=4
+  for ((try=1; ; try++)); do
+    { err=$(docker pull "$1" 2>&1 >&3) && return 0; } 3>&1
+    err=${err##*$'\n'}
+    [[ ! $err =~ (not\ found|manifest\ unknown|access\ denied|invalid\ reference|no\ space\ left) ]] && ((try < max)) || break
+    warn "couldn't download $1 yet: $err"
+    say "    Trying again in $delay seconds (try $((try+1)) of $max)"
+    sleep "$delay"; delay=$((delay < 30 ? delay*2 : 60))
+  done
+  docker image inspect "$1" >/dev/null 2>&1 \
+    || die "couldn't download $1: $err. Your choices are saved, so just re-run the installer later"
+  warn "couldn't update $1 ($err); using the version already here"
+}
+pull_stack() { # pull_stack <stack>   one image at a time, which also asks less of the registry at once
+  local imgs img
+  imgs=$(cd "$STACKS/$1" && docker compose config --images | sort -u) || die "couldn't read the $1 stack's compose file (message above)"
+  for img in $imgs; do pull_image "$img"; done
+}
 compose_up() { # compose_up <stack> [service...]
   [[ -n "$RENDER_ONLY" ]] && { ok "(render-only) would start $1 ${*:2}"; return; }
-  (cd "$STACKS/$1" && docker compose pull -q "${@:2}" && docker compose up -d "${@:2}") \
+  pull_stack "$1"
+  (cd "$STACKS/$1" && docker compose up -d "${@:2}") \
     && cp "$STACKS/$1/docker-compose.yml" "$STACKS/$1/.deployed.yml" && own "$STACKS/$1/.deployed.yml" \
     && ok "started $1${2:+ (${*:2})}"
 }
@@ -224,7 +247,7 @@ deploy() {
     if [[ $keep ]]; then cp "$f.portainer" "$f"; own "$f"; else own "$f.portainer"; backup "$f.portainer"; fi
     rm -f "$f.portainer"
   fi
-  (cd "$STACKS/$s" && docker compose pull -q) || warn "couldn't pull every image for $s; trying with what's here"
+  pull_stack "$s"
   # recorded first, so a failed try isn't mistaken for your own edit later
   [[ $keep ]] || { cp "$f" "$last.pending"; own "$last.pending"; }
   pt deploy "$s" "$f" "$STACKS/$s/.env" || die "Portainer couldn't deploy $s (message above). Fix it and re-run the installer"
