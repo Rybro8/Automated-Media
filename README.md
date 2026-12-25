@@ -35,6 +35,8 @@ The installer:
 4. Asks for each external token only if you picked the part that needs it, with
    step-by-step instructions on where to get it: VPN WireGuard key, Discord webhooks,
    Discord bot token and your user ID, Cloudflare Tunnel token. Input is checked as you go.
+   The VPN country is checked against your provider's own list, so "United States", "USA" and
+   "us" all work, whichever of them your provider uses.
 5. Starts the apps, then **reads the API keys Sonarr/Radarr/Lidarr/Prowlarr/Bazarr
    generate on first start**, and walks you through the ones that need a click
    (Jellyfin's key and Seerr's sign-in; Seerr's own key is read for you). You pick the

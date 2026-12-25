@@ -83,6 +83,58 @@ ask_req() {
     warn "expected something like: $ex"
   done
 }
+# The VPN container only accepts its own country names, and they differ per provider (Mullvad has
+# "USA", Proton VPN "United States"). So ask the container's image which names it knows.
+COUNTRIES=()
+load_countries() { # load_countries <provider>   -> COUNTRIES; stays empty if the provider has no country list
+  local img; COUNTRIES=()
+  img=$(sed -n 's/^    image: *\(.*gluetun.*\)$/\1/p' "$REPO/stacks/pirate/docker-compose.yml" | head -1)
+  say "  Getting the list of countries for $1…"
+  docker pull -q "$img" >/dev/null 2>&1 || true   # needed later anyway
+  # names with other characters (Cote d'Ivoire) can't be stored in the .env files, so they're left out
+  mapfile -t COUNTRIES < <({ docker run --rm --network none "$img" format-servers "-$1" -format json 2>/dev/null || true; } | python3 -I -c '
+import json, re, sys
+try:
+    names = {s.get("country") or "" for s in json.load(sys.stdin) if s.get("vpn") == "wireguard"}
+except (ValueError, AttributeError, TypeError):
+    names = set()
+print("\n".join(sorted(n for n in names if re.fullmatch(r"[A-Za-z][A-Za-z .()-]*", n))))' | sed '/^$/d')
+}
+country_id() { # the same id for every way to write a country: case, spaces and dots don't matter
+  local c=${1,,}; c=${c//[[:space:].]/}
+  case $c in us|usa|america|unitedstates|unitedstatesofamerica) c=usa ;;
+             uk|gb|greatbritain|unitedkingdom) c=uk ;; esac
+  printf '%s' "$c"
+}
+match_countries() { # match_countries "a, b"   -> MATCHED (as the provider spells them) or UNKNOWN
+  local part name id parts; MATCHED='' UNKNOWN=''
+  IFS=, read -ra parts <<<"$1"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    read -r part <<<"$part"   # trims
+    [[ -n $part ]] || continue
+    if ((${#COUNTRIES[@]})); then
+      id=$(country_id "$part"); UNKNOWN=$part
+      for name in "${COUNTRIES[@]}"; do [[ $(country_id "$name") == "$id" ]] && { part=$name; UNKNOWN=''; break; }; done
+      [[ -z $UNKNOWN ]] || return 1
+    elif [[ ! $part =~ ^[A-Za-z][A-Za-z\ .\(\)-]*$ ]]; then UNKNOWN=$part; return 1; fi
+    MATCHED+=${MATCHED:+,}$part
+  done
+  [[ -n $MATCHED ]]
+}
+ask_country() { # -> V[VPN_COUNTRY]
+  local cur=${V[VPN_COUNTRY]:-USA} a
+  if [[ -n "$RENDER_ONLY" ]]; then V[VPN_COUNTRY]=$cur; return; fi
+  load_countries "${V[VPN_PROVIDER]}"
+  if match_countries "$cur"; then cur=$MATCHED; else cur=''; fi   # also repairs a saved "UnitedStates"
+  while true; do
+    read -rp "  VPN server country (several: separate with commas)${cur:+ ${D}[$cur]${N}}: " a </dev/tty; a=${a:-$cur}
+    if match_countries "$a"; then V[VPN_COUNTRY]=$MATCHED; ok "VPN country: $MATCHED"; return; fi
+    if ((${#COUNTRIES[@]})); then
+      warn "${V[VPN_PROVIDER]} has no servers in \"${UNKNOWN:-$a}\". Pick from:"
+      printf '%s, ' "${COUNTRIES[@]}" | sed 's/, $//' | fold -s -w 76 | sed 's/^/      /'; echo
+    else warn "expected something like: United States"; fi
+  done
+}
 # pick a value already collected (e.g. reuse one webhook for several things)
 ask_webhook() {
   local key=$1 what=$2 last=${LAST_WEBHOOK:-}
@@ -580,7 +632,7 @@ say "  ${D}Re-running? Press Enter at any prompt to keep the value you already h
 
 if [[ $P_VPN ]]; then
   ask_req VPN_PROVIDER "VPN provider (gluetun name: mullvad, protonvpn, airvpn, …)" '^[a-z0-9_-]+$' mullvad mullvad
-  ask_req VPN_COUNTRY  "VPN server country" '^[A-Za-z,]+$' USA USA
+  ask_country
   sed -i -e "s#VPN_SERVICE_PROVIDER=mullvad#VPN_SERVICE_PROVIDER=${V[VPN_PROVIDER]}#" \
          -e "s#SERVER_COUNTRIES=USA#SERVER_COUNTRIES=${V[VPN_COUNTRY]}#" "$STACKS/pirate/docker-compose.yml"
   if [[ ${V[VPN_PROVIDER]} == mullvad ]]; then
